@@ -4,6 +4,7 @@
 \usepackage{url}
 \usepackage{natbib}
 \usepackage{graphicx}
+\usepackage{tikz}
 \usepackage{cleveref} % this must be the last package to be loaded
 
 \newcommand{\emailaddr}[1]{\href{mailto:#1}{\texttt{#1}}}
@@ -28,7 +29,23 @@
 \maketitle
 
 \begin{abstract}
-    Up to $\sim$2000 characters briefly describing the project.
+Listen Together is a web application that lets a group of people listen to the same music at the same time, even
+when they are in different places. A user creates a room and shares its code; the others join from their browsers.
+The participants of a room share a queue of tracks, control the playback together, and can vote to skip a track.
+Every change appears for all participants without refreshing the page.
+
+The main challenge of the project is to keep the state of a room consistent while several participants change it at
+the same time, through different servers. The server side consists of several identical, stateless backend servers
+behind a load balancer, and the rooms are stored in a shared database. The backend servers never communicate
+directly: the database notifies all of them when a room changes, and each one sends the new state to its own clients
+over WebSocket. Changes made at the same moment are protected by optimistic concurrency control: each room has a
+version number, and a change based on an old version is rejected and repeated. If a backend server fails, its clients
+reconnect to another one automatically and receive the current state of the room.
+
+The system is implemented with React, FastAPI, MongoDB and nginx, and is deployed with Docker Compose. In our tests
+with two backend servers, all 20 tracks added to a room at the same moment were kept, while some of them were lost
+without the version check. After a backend server was stopped, the clients reconnected in less than two seconds. The
+main limits are that the database and the load balancer are not replicated, and that users are not authenticated.
 \end{abstract}
 
 \section*{Disclaimer (if needed)}
@@ -41,164 +58,8 @@ the author reviewed and edited the content as needed
 and take full responsibility for the content of the final report/artifact.
 
 
-\section{MY OWN NOTES!!!!!}
-is playing is the state. play and pause are the actions that change it correctly. 
-It's like a light: the light being on is the state, and the switch is the action.
-They look unnecessary right now because yours only flip is playing. The real actions do more:
-pause must also calculate position = position + (time - updated at). Otherwise everyone would resume 
-from the wrong point.
-play must load the first song when nothing is loaded, and set updated at to now.
-There's also a distributed-systems reason. Why not let the frontend send 
-\{"is playing": false, "position": 83.2\} directly? Every browser has its own clock and 
-position, so five users would send five slightly different values. When the server works 
-out the state from its own clock, there is one source of truth, and that's the basis for syncing.
-
-
-Play pressed, nothing loaded	A user	play calls it
-Skip	A user, later after a vote	skip calls it
-The song ends on its own	Nobody presses anything	Not solved yet
-For the third one, I recommend that the browsers report it: when the audio ends, the browser sends "track 3 
-ended". With five people in a room, five browsers send that message, so the server has to accept the first 
-and ignore the other four. It can do that by checking whether "3" is still the current song, and doing nothing 
-if it isn't. Handling repeated messages safely like this is called idempotency, and it's a good topic for your 
-project.
-
-That needs a frontend, so build play, pause and skip now, and leave "song ended" for the WebSocket step.
-
-
-With REST, only the client can start a conversation. The browser asks and the server answers, and the server 
-can never speak first.
-
-The server knows the queue changed, but it has no way to tell Elzem. With only REST, her browser would 
-have to keep asking, "anything new? anything new?", once every second. That's called polling. It's wasteful, 
-and changes still arrive late.
-A WebSocket is a connection that stays open, so either side can send a message at any time
-
-websocket automatically runs TCP.
-TCP only guarantees delivery while the connection is open. If Elzem's Wi-Fi drops for 10 seconds:
-
-Her connection breaks.
-Messages the server sends during those 10 seconds never reach her.
-When she reconnects, her browser still shows the old queue.
-TCP can't fix this, because it's a new connection. Your application has to. This is easy with the design
- we chose, where the server always sends the whole room state, not just "song 3 was added":
-
-When a browser connects or reconnects, the server immediately sends it the current room. Anything it missed
- is fixed by that one message.
-
-This is a real fault-tolerance question, and exactly the kind of thing your course looks at.
-
-accept and send json are async in FastAPI, which is why connect and broadcast are async too. disconnect 
-only changes a list and doesn't wait for anything, so it stays a normal def
-
-There's one manager for the whole server, with one list per room inside it
-
-each tab is a client. In distributed-systems terms, the server is the node. Rooms aren't nodes; they're just entries in a dictionary.
-Application-level multicast: the group logic is in your code, not the network.
-Publish subscribe (pub/sub): tabs subscribe to a room by connecting to its WebSocket, and actions publish updates to that room. This is a standard distributed-systems pattern, and probably the best term for your report.
-So you could describe it as "room updates are published to all clients subscribed to that room, over their WebSocket connections."
-REST (fetch) is a letter: you ask, you get one answer, and it's done.
-A WebSocket is an open line: the server can talk whenever something changes.
-The idea first
-Who notices the end? The browsers, because they're the ones playing. The \textless{}audio\textgreater{} element fires an ended event when the song finishes. The server never plays anything, so it has nothing to notice.
-
-The problem: with 3 tabs open, the song ends in all 3, so the server gets 3 reports. If each report meant "next track", you'd skip 2 songs.
-
-The solution: each report says which playback it saw: the track id and the updated at of that moment. 
-The server moves on only if that is still the current playback.
-
-Doing it once or three times gives the same result. That's idempotency.
-
-Why not just track id? Because duplicates are allowed in the queue. If track 1 is queued twice, 
-a late report would skip the second copy too. updated at is new every time a song starts, so it tells the 
-two copies apart.
-
-One more exam point: skip is not idempotent. If two people press skip at the same moment, two songs are skipped. Same problem, same possible fix, and a good thing to mention if you're asked about it.
-
-Browser → localhost:8080
-  → Docker forwards port 8080 to the frontend container (port 80)        docker-compose.yml: "8080:80"
-  → nginx sees /rooms/... → forwards to http://backend:8000              nginx.conf: proxy pass
-  → FastAPI endpoint → service → MongoRoomStore                          your Python code
-  → PyMongo sends it to mongo:27017 → Mongo saves the document           MONGO URL in compose
-  → the answer goes back the same way
-
-Mongo doesn't know about the backends, so how does it connect them?
-The difference is where the data lives:
-
-The dict lives inside one backend program's memory. Another program can't look inside it. Two uvicorns means two separate memories.
-Mongo is its own program, reachable over the network at mongo:27017. Any backend that knows the address (MONGO URL) can read and write the same rooms.
-That's right: Mongo stores nothing about the backends, and it doesn't need to. The backends never talk to each other directly. Each one only talks to Mongo:
-
-
-This is called indirect communication through shared data
-
-
-Ours is a reverse proxy: it sits in front of the servers, and the browser thinks it's talking to one server. A load balancer is a reverse proxy that chooses between several servers each time. That's why the next step is a small change to nginx.conf: the same middleman, now with more than one backend to choose from.
-questions to answer:
-What's the difference between the dict in InMemoryRoomStore and MongoDB, and why does it matter with 2 backends?
-You click "add song" in Docker mode. Name every stop the request makes, from the browser to Mongo.
-Why did the rooms survive Ctrl+C and docker compose up? What would delete them?
-What does save in mongo.py do, and what does "upsert" mean?
-What is nginx doing in our project right now, and what does it become with -{}-scale backend=2?
-Why is Mongo a replica set with only one member, and what does that not give you?
-Why does the Dockerfile install requirements.txt when you already have a .venv?
-With 2 backends, why do some updates not reach the other tab?
-
-Each backend has three parts
-Part	Its job	Faces
-Endpoints (api/rooms.py)	receive clicks (play, skip...) and save the room to MongoDB	tabs → backend
-Listener (changes.py, new)	hears "a room changed!" from MongoDB	MongoDB → backend
-Manager (connections.py)	holds the open WebSockets and pushes the room to its own tabs	backend → tabs
-
-When nginx starts, it asks Docker's built-in name lookup (DNS), "what is backend?". With -{}-scale backend=2, Docker answers with two addresses, one per container. When a name has several addresses, nginx takes turns between them: backend 1, then backend 2, then backend 1 again. This is called round-robin
-a tab listens to one backend (its WebSocket), but talks to any backend (its clicks).
-
-Every room gets a counter, version, that goes up with every save. Saving becomes: "replace the room only if it still has the version I read." If someone saved in between, the version has moved on, nothing matches, and the save is rejected. The backend then reads the fresh room and does the action again:
-
-
-Backend 2: reads (version 5)              Backend 3: reads (version 5)
-Backend 2: save if version is 5 → yes now version 6
-Backend 3: save if version is 5 → no (it's 6) → reads again: version 6, queue [1]
-           → adds song 2 → save if version is 6 → yes  Result: [1, 2]
-This is called optimistic concurrency control: assume nobody interferes, and check at the moment of saving. The alternative is locking: lock the room before reading, and everyone else waits. That's slower, and a backend that crashes while holding the lock blocks the room.
-You've already used this idea once. track\_ended checks updated\_at before moving on, which is the same trick.
-
-ask 'what is the 'store' in mongo tests???
-
-
-Stateless replicas + MongoDB change streams as pub/sub: backends never talk to each other. One click shows up as change from MongoDB in both backends' logs.
-Fault tolerance:
-When a backend is stopped, its tabs reconnect to a running one in about 1.3 s (measured in the logs), and get the full room on connect, so nothing missed needs replaying.
-nginx re-checks Docker's DNS every 5 s, so a stopped backend costs at most one request with a 1 s delay (it was about 3 s per attempt before).
-A total outage recovers with no refresh.
-Lost update:
-It appears only with replication: with 2 backends, 11–19 of 20 songs survived, with 1 backend 20 of 20.
-It's fixed with optimistic concurrency (a version number, compare-and-swap, retry): 20 of 20, five runs in a row.
-The fix doesn't depend on the number of backends. It would also protect a single backend that used the async driver.
-Alternative considered: routing by room (partitioning) instead of replicas. Live updates would come for free, but failover is harder and load can be uneven.
-AI disclosure: besides the UI, the frontend tests and the Docker/Mongo setup, mention that the nginx configuration (DNS re-resolve, connect timeout) and the test scaffolding were AI-written. The DS logic (listener, reconnect, version check and retry) was written by you with guidance.
-\section{AI NOTES (written by Claude for my reference, remove before submitting)}
-
-\subsection*{Request models: where FastAPI reads request data}
-
-\begin{itemize}
-  \item Path parameter (\texttt{code} with \texttt{\{code\}} in the route): read from the URL path, e.g.\ \texttt{/rooms/ABC123/join}.
-  \item Plain parameter (\texttt{username: str}): read from the URL query, e.g.\ \texttt{/rooms/ABC123/join?username=marco}.
-  \item Request model (\texttt{body: UsernameRequest}): read from the JSON body, e.g.\ \texttt{\{"username": "marco"\}}.
-  \item REST convention: the URL says \emph{which} resource; the body carries the data being sent.
-  \item Request models give validation for free (an empty username is rejected with 422), documentation in \texttt{/docs}, and room to add fields later.
-  \item \texttt{UsernameRequest} is used when a request is about \emph{who} (create, join, vote); \texttt{TrackRequest} when it is about \emph{which song} (add to queue).
-\end{itemize}
-
-\subsection*{422 errors}
-
-\begin{itemize}
-  \item 422 means the request data is missing or has the wrong shape. FastAPI rejects it before the endpoint code runs.
-  \item To debug: \texttt{print(response.json())} in the test and run \texttt{pytest -s}. The \texttt{loc} field shows where FastAPI looked, e.g.\ \texttt{['query', 'username']}.
-\end{itemize}
-
 \section{Concept}\label{concept}
-  The product is a web application called \emph{Listen Together}. It works as a 'digital jukebox'. It lets a group of
+The product is a web application called \emph{Listen Together}. It works as a 'digital jukebox'. It lets a group of
 people listen to the same music at the same time, even when they are in different
 places. A user creates a room and shares its six-character code; the others join
 the room with that code and a username. Inside a room everyone shares one queue:
@@ -238,602 +99,854 @@ very little work, and the challenge is coordination, not computation.
 
 \section{Requirements Elicitation and Analysis}\label{requirements}
 
-\begin{itemize}
-  \item The requirements must explain \textbf{what} (not how) the software
-  being produced should do.
-  %
-  \begin{itemize}
-    \item you should not focus on the particular problems, but exclusively on
-    what you want the application to do.
-  \end{itemize}
+The requirements below describe what the system must do, not how it does it.
+Each one has an acceptance criterion: a check that shows the requirement is met.
 
-  \item Requirements must be clearly identified, and possibly numbered
+\subsection{Functional Requirements}\label{functional-requirements}
 
-  \item Requirements are divided into:
-  %
-  \begin{itemize}
-    \item \textbf{Functional}: some functionality the software should provide to the user
+\begin{enumerate}
+  \item A user can create a room by choosing a username.\\
+  \emph{Acceptance criterion:} the user receives a room code and is in the room as its host.
 
-    \item \textbf{Non-functional}: requirements that do not directly concern behavioural aspects, such as consistency, availability, etc.
+  \item A user can join an existing room with its code and a username.\\
+  \emph{Acceptance criterion:} the user enters that room and appears in the participant list of everyone in it. A wrong code, or a username already used in that room, is refused with an error message.
 
-    \item \textbf{Implementation}: constrain the entire phase of system realization, 
-    for instance by requiring the use of a specific programming language and/or a specific software tool
-    %
-    \begin{itemize}
-      \item these constraints should be adequately justified by political / economic / administrative reasons\ldots{}
-      \item \ldots{} otherwise, implementation choices should emerge \emph{as  a consequence of} design
-    \end{itemize}
-  \end{itemize}
+  \item A participant can see the room: its code, the participants (with the host marked), the current track and the queue.\\
+  \emph{Acceptance criterion:} all of these are shown on the room page.
 
-  \item If there are domain-specific terms, these should be explained in a glossary
-  
-  \item Each requirement must have its own \textbf{acceptance criterion}
-  %
-  \begin{itemize}
-    \item these will be important for the validation phase
-  \end{itemize}
-\end{itemize}
+  \item A participant can browse the catalogue of available tracks.\\
+  \emph{Acceptance criterion:} the catalogue is shown in the room, with title, artist and length of each track.
+
+  \item A participant can add a track from the catalogue to the queue.\\
+  \emph{Acceptance criterion:} the track appears at the end of the queue.
+
+  \item A participant can remove a track from the queue.\\
+  \emph{Acceptance criterion:} the track is no longer in the queue.
+
+  \item A participant can start and pause playback for the whole room.\\
+  \emph{Acceptance criterion:} music starts or stops in every participant's browser; after a pause, playback continues from the same second.
+
+  \item A participant can skip the current track.\\
+  \emph{Acceptance criterion:} the next track in the queue immediately becomes the current one (if the room is paused, it stays paused); if the queue is empty, playback stops.
+
+  \item A participant can vote to skip the current track.\\
+  \emph{Acceptance criterion:} each participant's vote is counted once; when more than half of the participants have voted, the track is skipped.
+
+  \item When a track ends, the next track in the queue starts by itself.\\
+  \emph{Acceptance criterion:} the next track starts for everyone, and the room moves forward exactly one track, even though every open browser reports the end of the track.
+
+  \item A participant who refreshes the page stays in the same room.\\
+  \emph{Acceptance criterion:} after a refresh the same room is shown, without joining again.
+\end{enumerate}
+
+\subsection{Non-Functional Requirements}\label{non-functional-requirements}
+
+\begin{enumerate}
+  \item \textbf{Consistency:} all participants of a room see the same room state (queue, current track, play or pause, participants).\\
+  \emph{Acceptance criterion:} with two browsers connected to different backend instances, after any action both show the same state.
+
+  \item \textbf{Real-time updates:} a change made by one participant appears for the others without refreshing the page.\\
+  \emph{Acceptance criterion:} a song added in one browser appears in the other browser within about one second.
+
+  \item \textbf{Synchronized playback:} all participants hear the same part of the track at the same time.\\
+  \emph{Acceptance criterion:} two browsers that joined at different moments play the same second of the track (assuming the devices' clocks are correct).
+
+  \item \textbf{No lost updates:} changes made at the same moment by different participants are all kept.\\
+  \emph{Acceptance criterion:} when 20 songs are added at the same moment through two backend instances, all 20 are in the queue.
+
+  \item \textbf{Fault tolerance:} if one backend instance stops, participants can keep using the room.\\
+  \emph{Acceptance criterion:} after stopping the backend instance a browser is connected to, the browser reconnects by itself within a few seconds, without a refresh, and receives the other participants' changes again.
+
+  \item \textbf{Durability:} rooms are not lost when the servers restart.\\
+  \emph{Acceptance criterion:} after restarting all backend instances, existing rooms and their queues are still there.
+
+  \item \textbf{Scalability:} more backend instances can be added without changing the code.\\
+  \emph{Acceptance criterion:} the system behaves the same with one and with two backend instances.
+\end{enumerate}
+
+\subsection{Implementation Requirements}\label{implementation-requirements}
+
+\begin{enumerate}
+  \item The whole system (database, backend instances, web server) runs with Docker Compose, so that one command starts everything on any machine with Docker.\\
+  \emph{Acceptance criterion:} \texttt{docker compose up --build} starts a working system.
+
+  \item Only music that may be legally shared is used, because of copyright.\\
+  \emph{Acceptance criterion:} all tracks are public domain (CC0), and their sources are listed in the repository.
+
+  \item The project includes automated tests, as required by the course.\\
+  \emph{Acceptance criterion:} the test suites run with one command each and pass.
+\end{enumerate}
+
+\subsection{Glossary}\label{glossary}
+
+\begin{description}
+  \item[Room] a shared listening space, identified by a room code.
+  \item[Room code] six letters or digits that identify a room; sharing it lets others join.
+  \item[Host] the participant who created the room.
+  \item[Participant] a user who is in a room.
+  \item[Catalogue] the fixed list of tracks that can be played.
+  \item[Queue] the ordered list of tracks that will play next; a track leaves the queue when it starts playing.
+  \item[Vote to skip] a request to skip the current track; the track is skipped when more than half of the participants have voted.
+  \item[Backend instance] one running copy of the server program; several of them run at the same time.
+\end{description}
 
 \subsection{Relevant Distributed System Features}
 \label{ds-features}
 
-Motivate which distributed system features are relevant for your project, and which are not.
-%
+This section explains which distributed system features are relevant for the project, and which are not.
+
 \begin{itemize}
-  \item transparency
-  \begin{itemize}
-    \item does your system need to hide distribution details from users or developers?
-    \item is it important that failures, location, or replication are invisible?
-  \end{itemize}
+  \item \textbf{Transparency: relevant.} The system hides distribution from its users. All users reach the application through one address, and they cannot tell which backend instance serves them, or that there are several of them. When one backend instance fails, another one takes over without the user having to do anything: the page reconnects by itself. Failures are almost invisible; the only sign is a status dot that turns grey for about a second. Distribution is not hidden from the developers: the code deals with it explicitly, for example when two backend instances change the same room at the same time.
 
-  \item fault tolerance, dependability -- availability, reliability, integrity, maintainability, safety
-  \begin{itemize}
-    \item what happens if a component fails? is uninterrupted service required?
-    \item is data loss or corruption unacceptable?
-    \item how quickly must the system recover from faults?
-  \end{itemize}
+  \item \textbf{Fault tolerance and dependability: relevant.} When one backend instance fails, the system recovers by itself. The browsers that were connected to it lose their live updates, so they try to reconnect every second until a running backend instance answers; in our tests this took about 1.3 seconds. Uninterrupted service is not required for a music application: a pause of a few seconds is acceptable. Data loss and corruption, however, are not acceptable. Rooms are stored in a database, so they survive the failure of any backend instance. To avoid corrupting a room when two backend instances change it at the same time, every room has a version number: a change is saved only if the room still has the version that was read; otherwise the change is repeated on the fresh room, up to five times. The database and the load balancer are single points of failure: if one of them stops, the whole system stops. Replicating them is outside the scope of this project.
 
-  \item scalability
-  \begin{itemize}
-    \item will the system need to handle increasing numbers of users, requests, or data?
-    \item is it expected to grow over time?
-  \end{itemize}
+  \item \textbf{Scalability: moderately relevant.} The system can handle a growing number of users and requests, moderately. Several backend instances handle requests at the same time, so more users can be served by starting more instances, without changing the code. The limit is the components that all instances share: the single database and the single load balancer. The amount of data stays small: a room is a small record, and the catalogue is fixed. The project is not expected to grow beyond a demonstration.
 
-  \item security, trust
-  \begin{itemize}
-    \item is sensitive data being processed or stored?
-    \item are there multiple user roles with different permissions?
-    \item is authentication or authorization required?
-  \end{itemize}
+  \item \textbf{Security and trust: of low relevance.} No sensitive data is processed or stored, and no authentication is required. The only information asked from users is a username of 1 to 30 characters, which is only a display name. There are two roles, host and participant, but they have the same permissions: anyone who knows a room code can join the room and control it.
 
-  \item resource sharing
-  \begin{itemize}
-    \item do multiple users or components need access to shared resources?
-    \item is coordination or synchronization needed?
-  \end{itemize}
+  \item \textbf{Resource sharing: relevant.} The users of a room share the room itself: its queue, its current track and its playback state. They also share the music catalogue, whose audio files are stored on the server. Synchronization is needed so that everyone plays the same music at the same time, from different places and on different devices. Coordination is also needed between the backend instances: each one must learn about the changes made by the others, and changes made at the same time must not overwrite each other.
 
-  \item openness, interoperability, heterogeneity of components
-  \begin{itemize}
-    \item Will your system interact with external systems or use components built with different technologies?
-    \item Is standardization or compatibility important?
-  \end{itemize}
+  \item \textbf{Openness, interoperability and heterogeneity: of low relevance.} The system does not interact with external systems. Its own components are built with different technologies (a JavaScript web page, a Python server, a database and a web server), but they communicate through standard protocols: HTTP with JSON, WebSocket, and the database's own protocol. Thanks to these standards, any modern web browser can be a client. 
 
-  \item evolvability, maintainability
-  \begin{itemize}
-    \item Will the system need to be updated or extended after deployment?
-    \item Is long-term maintenance a concern?
-  \end{itemize}
+  \item \textbf{Evolvability and maintainability: of low relevance.} Long-term maintenance is not a concern, but the system is extensible, so new features can be added in the future. The server is split into layers (interface, application rules and storage); for example, the storage was changed from memory to a database without changing the application rules.
 
-  \item performance, concurrency, computation / communication efficiency, bandwidth
-  \begin{itemize}
-    \item Are there strict requirements on response time or throughput?
-    \item Will many operations happen in parallel?
-    \item Is network usage a concern?
-  \end{itemize}
+  \item \textbf{Performance, concurrency and bandwidth: partly relevant.} There are no strict requirements on response time or throughput, but changes should appear for everyone within about a second, and playback must stay synchronized. Concurrency is central: several participants can act at the same moment, through different backend instances, and every backend instance keeps many connections open at the same time. Computation is very light. Most of the network traffic is the music itself, since every participant downloads the audio from the server. Room updates are small messages that contain the whole room state; this is simple and is not a problem for rooms of this size.
 
-  \item economy, costs  
-  \begin{itemize}
-    \item Are there budget constraints for development, deployment, or operation?
-    \item Is minimizing resource usage important?
-  \end{itemize}
+  \item \textbf{Economy and costs: not relevant.} There is no budget. The system runs on a single machine with free and open-source software only, and the music is in the public domain, so there are no license costs. Minimizing resource usage is not a goal, although all the components are light enough to run on a normal laptop.
 \end{itemize}
 
 \section{Design}\label{design}
 
-This chapter explains the strategies used to meet the requirements identified in the analysis. 
-%
-Ideally, the design should be the same, regardless of the technological choices made during the implementation phase.
-
-\begin{quote}
-You can re-arrange the sections as you prefer, but all the sections must be present in the end
-\end{quote}
-
-\noindent
-\textbf{Important:} try to motivate your design choices in relation to the requirements and features identified 
-in \cref{requirements} and \cref{ds-features}.
+This chapter explains the strategies used to meet the requirements identified in the analysis.
 
 \subsection{Architecture}\label{architecture}
 
-As the architectural style, a monolith, layered architecture is preferred. It is simple and easy to 
-follow the code and understand it compared to the other architectural styles. It contains three layers: 
-Presentation layer which contains the REST api and websockets, domain layer which contains the business 
-logic and rules, and the persistence layer which contains the database/storage. Each layer only interacts 
-with the layers directly above and below it. Layered architecture is chosen because the database is small 
-so direct interaction between business and persistence layer is simple. Moreover, Business layer can be 
-isolated from the communication protocols. Clean and hexagonal architectures were also considered. 
-They protect the business logic further by making storage depend on an interface defined by the application, 
-but they require additional abstractions. Because the domain is small and the project is developed by one 
-person, this extra structure was not considered worthwhile.
+The system is designed as a web application, with a client-server architecture. The client is a web
+application that runs in the user's browser, while the server is a backend application that handles
+requests from the client and interacts with the database. The server is responsible for managing the
+rooms (their participants, the shared queue and the playback state), while the client provides a user
+interface for interacting with the system. Besides answering requests, the server also pushes every
+change of a room to the clients in that room, so that they are updated without having to ask.
 
+The server side is replicated: several identical backend instances run at the same time behind a load
+balancer, which distributes the requests among them. The instances are stateless~\cite{vansteen2023distributed}: apart from the
+connections of their own clients, they keep no data of their own, and all rooms are stored in a shared
+database. Therefore any instance can handle any request, more instances can be started when more users
+arrive, and the failure of one instance does not lose any room (fault tolerance and scalability,
+\cref{non-functional-requirements}). The instances never communicate with each other directly. Instead,
+the database notifies every instance whenever a room changes, and each instance forwards the change to
+its own clients. In this way, the database also works as a publish-subscribe channel between the
+instances: a change made through any instance reaches every client.
 
-The system is designed as a web application, with a client-server architecture. The client is a web 
-application that runs in the user's browser, while the server is a backend application that handles 
-requests from the client and interacts with the database. The server is responsible for managing user 
-accounts, playlists, and songs, while the client provides a user interface for interacting with the system.
+Each backend instance follows a layered architecture and is built as a single service (a monolith)
+rather than as several microservices. Compared to other architectural styles, this keeps the code simple
+and easy to follow. It contains three layers: the presentation layer, which contains the REST API~\cite{fielding2000architectural}, the
+WebSocket endpoint and the code that pushes updates to the clients; the domain layer, which contains the
+business logic and rules; and the persistence layer, which reads and writes the rooms in the database
+(or in memory, during development and testing). Each layer only interacts with the layers directly above
+and below it. The only exception is the listener for database changes, which receives change
+notifications directly from the database and forwards them to the clients, since no business rule is
+involved. Layered architecture is chosen because the domain is small, so direct interaction between the
+business and persistence layers is simple. Moreover, the business layer is isolated from the
+communication protocols: it knows nothing about HTTP or WebSockets. Clean and hexagonal architectures
+were also considered. They protect the business logic further by making storage depend on an interface
+defined by the application, but they require additional abstractions. Because the domain is small and
+the project is developed by one person, this extra structure was not considered worthwhile.
 
-
-Stateless replicas + MongoDB change streams as pub/sub: backends never talk to each other. One click shows up as change from MongoDB in both backends' logs.
-
-Alternative considered: routing by room (partitioning) instead of replicas. Live updates would come for free, but failover is harder and load can be uneven.
+Two alternatives were considered for the server side. The first is to partition the rooms among the
+instances, so that all requests for a room always reach the same instance. All clients of a room would
+then be connected to the same instance, and live updates would need no coordination between instances.
+However, if that instance failed, its rooms would have to be moved to another one, and a very busy room
+could overload its instance while the others stay idle; replication was therefore preferred. The second
+is to use a dedicated message broker for the notifications between instances. It was not chosen because
+it would add one more component to deploy and keep running, while the database already provides change
+notifications.
 
 \subsection{Infrastructure}\label{infrastructure}
 
+The system consists of four kinds of components, shown in \cref{fig:components}:
+
 \begin{itemize}
-  \item are there \emph{infrastructural components} that need to be introduced? \emph{how many}?
-  %
-  \begin{itemize}
-    \item e.g.~\emph{clients}, \emph{servers}, \emph{load balancers},
-    \emph{caches}, \emph{databases}, \emph{message brokers},
-    \emph{queues}, \emph{workers}, \emph{proxies}, \emph{firewalls},
-    \emph{CDNs}, \emph{etc.}
-  \end{itemize}
-
-  \item how do components \emph{distribute} over the network? \emph{where}?
-  %
-  \begin{itemize}
-    \item e.g.~do servers / brokers / databases / etc. sit on the same
-    machine? on the same network? on the same datacenter? on the same
-    continent?
-  \end{itemize}
-
-  \item how do components \emph{find} each other?
-  %
-  \begin{itemize}
-    \item how to \emph{name} components?
-    \item e.g.~DNS, \emph{service discovery}, \emph{load balancing},
-    \emph{etc.}
-  \end{itemize}
+  \item \textbf{Clients:} the web application running in the users' browsers. Every open tab is a
+  separate client, so their number changes as users join and leave.
+  \item \textbf{Reverse proxy}~\cite{rfc9110}\textbf{:} one instance, which is the single entry point of the system. It
+  delivers the web application to the browsers and forwards all other requests to the backend servers.
+  It is also the load balancer: it takes turns between the available backend servers (round-robin~\cite{nginxloadbalancing}).
+  \item \textbf{Backend servers:} one or more identical instances, which execute the business logic,
+  deliver the audio files and push updates to the clients.
+  \item \textbf{Database:} one instance, shared by all backend servers. It stores the rooms and
+  notifies the backend servers of every change, so a separate message broker is not needed.
 \end{itemize}
 
-\begin{quote}
-Component diagrams are welcome here
-\end{quote}
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    component/.style={draw, rounded corners, align=center, minimum width=2.6cm, minimum height=1cm},
+    link/.style={<->, >=stealth},
+    note/.style={font=\footnotesize, align=center}
+  ]
+    \node[component] (c1) at (-2.5, 6)   {Client\\(browser tab)};
+    \node[component] (c2) at ( 2.5, 6)   {Client\\(browser tab)};
+    \node[component] (px) at ( 0, 3.8)   {Reverse proxy and\\load balancer};
+    \node[component] (b1) at (-2.5, 1.6) {Backend server 1};
+    \node[component] (b2) at ( 2.5, 1.6) {Backend server N};
+    \node            (dt) at ( 0, 1.6)   {\ldots};
+    \node[component] (db) at ( 0, -0.6)  {Database};
 
-each tab is a client. In distributed-systems terms, the server is the node. Rooms aren't nodes; they're just entries in a dictionary.
+    \draw[link] (c1) -- (px);
+    \draw[link] (c2) -- (px);
+    \draw[link] (px) -- (b1);
+    \draw[link] (px) -- (b2);
+    \draw[link] (b1) -- (db);
+    \draw[link] (b2) -- (db);
 
-Browser → localhost:8080
-  → Docker forwards port 8080 to the frontend container (port 80)        docker-compose.yml: "8080:80"
-  → nginx sees /rooms/... → forwards to http://backend:8000              nginx.conf: proxy pass
-  → FastAPI endpoint → service → MongoRoomStore                          your Python code
-  → PyMongo sends it to mongo:27017 → Mongo saves the document           MONGO URL in compose
-  → the answer goes back the same way
+    \node[note, anchor=west] at (2.2, 5.22) {HTTP and WebSocket};
+    \node[note, anchor=west] at (2.2, 2.7)  {HTTP and WebSocket};
+    \node[note, anchor=west] at (2.2, 0.3)  {reads, writes and\\change notifications};
 
-Ours is a reverse proxy: it sits in front of the servers, and the browser thinks it's talking to one server. A load balancer is a reverse proxy that chooses between several servers each time. That's why the next step is a small change to nginx.conf: the same middleman, now with more than one backend to choose from.
+    \draw[dashed, rounded corners] (-4.2, -1.4) rectangle (6, 4.95);
+    \node[note, anchor=south west] at (-4.1, -1.4) {private network};
+  \end{tikzpicture}
+  \caption{Components of the system and the connections between them.}
+  \label{fig:components}
+\end{figure}
+
+The clients run on the users' own devices, which can be anywhere as long as they can reach the reverse
+proxy over the network. The reverse proxy, the backend servers and the database run in separate
+containers, connected by a private virtual network. In the current deployment, all containers are on the
+same machine. This is not required by the design, because the components communicate only over the
+network and share no memory or files: they could also be placed on different machines, preferably in the
+same datacenter, since the backend servers contact the database for every operation on a room.
+
+The components find each other by name rather than by a fixed IP address. A client only needs to know the
+address of the reverse proxy, so it is not aware of how many backend servers exist. Inside the private
+network, each kind of component has a name that is resolved by an internal DNS server. All backend servers
+share one name, which the DNS server resolves to the addresses of all the running instances. The reverse
+proxy repeats this lookup every few seconds; in this way, new instances are discovered automatically and
+stopped ones are removed, without changing the configuration. The backend servers find the database by
+its name in the same way. They do not need to find each other, since they never communicate directly.
 
 \subsection{Modelling}\label{modelling}
 
+The domain has four main entities, shown in \cref{fig:classes}. A \emph{room} is the central one: it
+groups the people who listen together and the music they share. A \emph{participant} is a person in a
+room, identified by a username that is unique within that room; the participant who created the room is
+its host. A \emph{track} is a song of the catalogue. The \emph{playback} describes what the room is
+currently listening to. The shared queue and the votes to skip are not separate entities, but parts of
+the room.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    class/.style={draw, inner sep=2pt, font=\small},
+    note/.style={font=\footnotesize}
+  ]
+    \node[class] (room) at (0, 0) {%
+      \begin{tabular}{l}
+        \multicolumn{1}{c}{\textbf{Room}}\\ \hline
+        code: string\\
+        host: username\\
+        participants: list of usernames\\
+        queue: list of track ids\\
+        votes\_to\_skip: list of usernames\\
+        version: integer
+      \end{tabular}};
+    \node[class] (playback) at (7.5, 0) {%
+      \begin{tabular}{l}
+        \multicolumn{1}{c}{\textbf{Playback}}\\ \hline
+        track\_id: track id (optional)\\
+        is\_playing: boolean\\
+        position: seconds\\
+        updated\_at: timestamp
+      \end{tabular}};
+    \node[class] (track) at (3.75, -4.4) {%
+      \begin{tabular}{l}
+        \multicolumn{1}{c}{\textbf{Track}}\\ \hline
+        id: string\\
+        title: string\\
+        artist: string\\
+        duration: seconds\\
+        file\_path: string
+      \end{tabular}};
+
+    \draw (room) -- node[note, above] {has} node[note, below, pos=0.12] {1}
+      node[note, below, pos=0.88] {1} (playback);
+    \draw[->, >=stealth] (room.south) |- node[note, left, pos=0.25] {queue} node[note, above, pos=0.9] {*} (track.west);
+    \draw[->, >=stealth] (playback.south) |- node[note, right, pos=0.25] {current track} node[note, above, pos=0.9] {0..1} (track.east);
+  \end{tikzpicture}
+  \caption{Domain entities. A participant is represented by a username, so it has no class of its own.}
+  \label{fig:classes}
+\end{figure}
+
+The entities are mapped to the infrastructural components as follows. Rooms are stored in the database,
+together with their participants, queue, votes and playback, and they are kept until they are deleted
+manually. The backend servers contain the logic that changes the rooms, but they do not keep the rooms
+themselves. The tracks never change, so the catalogue and the audio files are part of every backend
+server. The client only holds a copy of its room, which is replaced at every update; it also downloads
+the audio file of the current track and plays it locally.
+
+The domain events are: room created, participant joined, track added to the queue, track removed from the
+queue, playback started, playback paused, vote to skip cast, track skipped and track ended.
+
+Three sorts of messages are exchanged between the components:
+
 \begin{itemize}
-  \item which \textbf{domain entities} are there?
-  %
-  \begin{itemize}
-    \item e.g.~\emph{users}, \emph{products}, \emph{orders}, \emph{etc.}
-  \end{itemize}
-  
-  \item how do \emph{domain entities} \textbf{map to} \emph{infrastructural components}?
-  %
-  \begin{itemize}
-    \item e.g.~state of a video game on central server, while inputs/representations on clients
-    \item e.g.~where to store messages in an IM app? for how long?
-  \end{itemize}
-
-  \item which \textbf{domain events} are there?
-  %
-  \begin{itemize}
-    \item e.g.~\emph{user registered}, \emph{product added to cart}, \emph{order placed}, \emph{etc.}
-  \end{itemize}
-  
-  \item which sorts of \textbf{messages} are exchanged?
-  %
-  \begin{itemize}
-    \item e.g.~\emph{commands}, \emph{events}, \emph{queries}, \emph{etc.}
-  \end{itemize}
-
-  \item what information does the \textbf{state} of the system comprehend
-  %
-  \begin{itemize}
-    \item e.g.~\emph{users' data}, \emph{products' data}, \emph{orders' data}, \emph{etc.}
-  \end{itemize}
+  \item \textbf{Commands} ask the system to change something. Clients send them to create or join a room,
+  add or remove a track, play, pause, skip, vote to skip, and report that the current track has ended.
+  \item \textbf{Queries} ask for information without changing it. Clients use them to get the catalogue
+  or the current state of a room.
+  \item \textbf{Events} announce that something has changed. The database notifies the backend servers
+  that a room has changed, and the backend servers send a \emph{room updated} event to the clients. All
+  domain events that change an existing room lead to this same message, which contains the whole room, so
+  the client does not need separate logic for each kind of change.
 \end{itemize}
 
-\begin{quote}
-Class diagram are welcome here
-\end{quote}
+The state of the system consists of all existing rooms. For each room, it includes the code, the host, the
+participants, the queue, the votes to skip, a version number used to detect concurrent changes
+(\cref{data-and-consistency-issues}), and the playback. The playback state contains the current track,
+whether it is playing, its position, and the time at which that position was saved. The position is not
+updated continuously: while a track is playing, the client calculates the current position by adding the
+time that has passed since the last save.
 
 \subsection{Interaction}\label{interaction}
 
+The components interact according to two patterns: request-response and publish-subscribe~\cite{eugster2003many}.
+
+\textbf{Request-response} is used when a client wants to do or to know something. The client sends an HTTP
+request to the REST API through the reverse proxy, which forwards it to one of the backend servers. For a
+command, the backend server reads the room from the database, applies the change, saves the room, and then
+answers the client with the updated room. The backend servers and the database also interact by
+request-response when rooms are read and saved.
+
+\textbf{Publish-subscribe} is used to inform all the other clients of a change. With REST, only the client
+can start a conversation: the server knows that the queue has changed, but it has no way to tell the
+clients. With only REST, the clients would have to perform polling, that is, to ask repeatedly whether
+something has changed. Instead, a WebSocket~\cite{rfc6455} is a connection that stays open, so either side can send a
+message at any time. In this system, it is used by the server to push updates. The pattern is applied
+twice:
+
 \begin{itemize}
-  \item how do components \emph{communicate}? \emph{when}? \emph{what}?
-  \item \emph{which} \textbf{interaction patterns} do they enact?
+  \item The backend servers subscribe to the changes of the rooms in the database. Whenever a room is
+  saved, the database notifies all of them. This step is needed because the backend servers do not
+  communicate with each other, and the clients of a room may be connected to different ones.
+  \item The clients subscribe to a room by connecting to its WebSocket. When a backend server is notified
+  of a change, it sends the updated room to all of its own clients that are subscribed to that room. This
+  is a form of application-level multicast~\cite{vansteen2023distributed}, since the group of receivers is managed by the application and
+  not by the network.
 \end{itemize}
 
-\begin{quote}
-Sequence diagrams are welcome here
-\end{quote}
+As a consequence, a client receives updates from one backend server, the one that holds its WebSocket
+connection, while its requests can be handled by any of them. When a WebSocket connection is opened, the
+backend server immediately sends the current state of the room. Therefore, a client that reconnects after
+a failure receives the latest state without having to recover the updates it missed.
 
-With REST, only the client can start a conversation. The browser asks and the server answers, and the server 
-can never speak first.
+\Cref{fig:sequence} shows an example in which two clients of the same room are connected to different
+backend servers, and one of them adds a track to the queue.
 
-The server knows the queue changed, but it has no way to tell Elzem. With only REST, her browser would 
-have to keep asking, "anything new? anything new?", once every second. That's called polling. It's wasteful, 
-and changes still arrive late.
-A WebSocket is a connection that stays open, so either side can send a message at any time
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    actor/.style={draw, rounded corners, align=center, font=\small, minimum width=2cm, minimum height=0.8cm},
+    msg/.style={->, >=stealth},
+    reply/.style={->, >=stealth, dashed},
+    note/.style={font=\footnotesize, above, inner sep=2pt}
+  ]
+    \foreach \x/\n in {0/Client A, 3.1/Backend 1, 6.2/Database, 9.3/Backend 2, 12.4/Client B} {
+      \node[actor] at (\x, 0) {\n};
+      \draw[dotted] (\x, -0.4) -- (\x, -7.1);
+    }
+    \draw[msg]   (0, -1.1)   -- node[note] {add track}           (3.1, -1.1);
+    \draw[msg]   (3.1, -1.8) -- node[note] {read room}           (6.2, -1.8);
+    \draw[reply] (6.2, -2.5) -- node[note] {room}                (3.1, -2.5);
+    \draw[msg]   (3.1, -3.2) -- node[note] {save room}           (6.2, -3.2);
+    \draw[reply] (6.2, -3.9) -- node[note] {saved}               (3.1, -3.9);
+    \draw[reply] (3.1, -4.6) -- node[note] {updated room}        (0, -4.6);
+    \draw[msg]   (6.2, -5.6) -- node[note] {room changed}        (3.1, -5.6);
+    \draw[msg]   (6.2, -5.6) -- node[note] {room changed}        (9.3, -5.6);
+    \draw[msg]   (3.1, -6.6) -- node[note] {room updated}        (0, -6.6);
+    \draw[msg]   (9.3, -6.6) -- node[note] {room updated}        (12.4, -6.6);
+  \end{tikzpicture}
+  \caption{Client A adds a track to the queue. Dashed arrows are responses. Both clients already have an
+  open WebSocket connection. The reverse proxy, which forwards all messages between clients and backend
+  servers, is omitted for simplicity.}
+  \label{fig:sequence}
+\end{figure}
 
-Application-level multicast: the group logic is in your code, not the network.
-Publish subscribe (pub/sub): tabs subscribe to a room by connecting to its WebSocket, and actions publish updates to that room. This is a standard distributed-systems pattern, and probably the best term for your report.
-So you could describe it as "room updates are published to all clients subscribed to that room, over their WebSocket connections."
-REST (fetch) is a letter: you ask, you get one answer, and it's done.
-A WebSocket is an open line: the server can talk whenever something changes.
+The response to client A and the notifications from the database are independent, so they may arrive in a
+different order from the one shown. In this example the order does not matter, because both messages
+contain the same updated room.
 
-a tab listens to one backend (its WebSocket), but talks to any backend (its clicks).
 
 \subsection{Behaviour}\label{behaviour}
 
-\begin{itemize}
-  \item how does \emph{each} component \textbf{behave} individually (e.g.~in \emph{response} to \emph{events} or messages)?
-  \begin{itemize}
-    \item some components may be \emph{stateful}, others \emph{stateless}
-  \end{itemize}
+The components differ in what they remember:
 
-  \item which components are in charge of updating the \textbf{state} of the system? \emph{when}? \emph{how}?
+\begin{itemize}
+  \item \textbf{The database is stateful.} It holds the only authoritative copy of every room. When a room
+  is saved, it notifies all backend servers.
+  \item \textbf{The backend servers are stateless} with respect to the rooms. They react to two things. When
+  a command arrives from a client, they read the room, apply the rules of the domain and save the result.
+  When a notification arrives from the database, they send the updated room to their own clients in that
+  room. The only thing they keep in memory is the list of open WebSocket connections for each room. If a
+  backend server stops, this list is lost, but it is rebuilt when the clients reconnect.
+  \item \textbf{The reverse proxy is stateless} with respect to the application: it only forwards requests
+  and knows nothing about rooms.
+  \item \textbf{The client} holds a temporary copy of its room. At every update it replaces the copy,
+  refreshes the page and adjusts its audio player: it plays the current track from the current position, or
+  pauses it. It also remembers the room code and the username, so that the user stays in the room after a
+  page refresh.
 \end{itemize}
 
-\begin{quote}
-State diagrams are welcome here
-\end{quote}
+Only the backend servers update the state of the system, and only when they receive a command. Clients never
+send a new state, such as ``paused at second 83''; they send an action, such as ``pause'', and the backend
+server calculates the new state. If the clients sent positions, five participants would send five slightly
+different values. In this way there is a single source of truth, which is the basis for synchronized
+playback.
 
-is playing is the state. play and pause are the actions that change it correctly. 
-It's like a light: the light being on is the state, and the switch is the action.
-They look unnecessary right now because yours only flip is playing. The real actions do more:
-pause must also calculate position = position + (time - updated at). Otherwise everyone would resume 
-from the wrong point.
-play must load the first song when nothing is loaded, and set updated at to now.
-There's also a distributed-systems reason. Why not let the frontend send 
-\{"is playing": false, "position": 83.2\} directly? Every browser has its own clock and 
-position, so five users would send five slightly different values. When the server works 
-out the state from its own clock, there is one source of truth, and that's the basis for syncing.
+The part of the room with the most interesting behaviour is the playback. At any moment it is in one of three
+situations, shown in \cref{fig:playback}: nothing is loaded, a track is playing, or a track is paused. These are not
+stored under these names, but follow from two fields of the playback: \texttt{track\_id} (whether a track is loaded)
+and \texttt{is\_playing}.
 
-Play pressed, nothing loaded	A user	play calls it
-Skip	A user, later after a vote	skip calls it
-The song ends on its own	Nobody presses anything	Not solved yet
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    state/.style={draw, rounded corners, align=center, minimum width=2.6cm, minimum height=1cm},
+    move/.style={->, >=stealth},
+    note/.style={font=\footnotesize, align=center}
+  ]
+    \node[state] (idle)    at (0, 0)    {Nothing\\loaded};
+    \node[state] (playing) at (8, 0)    {Playing};
+    \node[state] (paused)  at (8, -3.6) {Paused};
+    \fill (-2.4, 0) circle (0.1);
 
-There's one manager for the whole server, with one list per room inside it
+    \draw[move] (-2.3, 0) -- (idle);
+    \draw[move] (idle.20) -- node[note, above] {play [queue not empty]} (playing.160);
+    \draw[move] (playing.200) -- node[note, below] {next track [queue empty]} (idle.340);
+    \draw[move] (playing.250) -- node[note, left] {pause} (paused.110);
+    \draw[move] (paused.70) -- node[note, right] {play} (playing.290);
+    \draw[move] (paused.west) -| node[note, below, pos=0.25] {next track [queue empty]} (idle.south);
+    \draw[move] (playing.60) .. controls (9.2, 1.7) and (6.8, 1.7) .. node[note, above] {next track [queue not empty]} (playing.120);
+    \draw[move] (paused.300) .. controls (9.2, -5.3) and (6.8, -5.3) .. node[note, below] {next track [queue not empty]} (paused.240);
+  \end{tikzpicture}
+  \caption{States of the playback of a room. ``Next track'' happens when a participant skips, when more than
+  half of the participants have voted to skip, or when the track ends.}
+  \label{fig:playback}
+\end{figure}
 
-Each backend has three parts
-Part	Its job	Faces
-Endpoints (api/rooms.py)	receive clicks (play, skip...) and save the room to MongoDB	tabs → backend
-Listener (changes.py, new)	hears "a room changed!" from MongoDB	MongoDB → backend
-Manager (connections.py)	holds the open WebSockets and pushes the room to its own tabs	backend → tabs
+The arrows in the figure are the actions that move the playback from one state to another:
+
+\begin{itemize}
+  \item \textbf{Play} loads the first track of the queue if nothing is loaded, and saves the current time. If
+  the queue is also empty, the command is refused with an error message.
+  \item \textbf{Pause} adds the time that has passed since the last save to the saved position. Without this
+  step, everyone would resume from the wrong point.
+  \item \textbf{Next track} takes the first track of the queue, sets the position to zero and deletes the
+  votes to skip. If the queue is empty, nothing is loaded any more.
+\end{itemize}
+
+The end of a track is noticed by the clients, not by the server, because only the clients actually play the
+audio. This means that in a room with three clients, the server receives three reports for the same track. If
+each report started the next track, two tracks would be skipped by mistake. For this reason, each report says
+which playback it refers to: the track and the time at which its playback was last saved. The backend server
+moves to the next track only if this is still the current playback, and ignores the report otherwise. The
+operation is therefore idempotent~\cite{rfc9110}: receiving the same report once or three times has the same effect. The
+track alone would not be enough, because the same track can be in the queue twice, and a late report would
+then also skip the second copy.
 
 \subsection{Data and Consistency Issues}\label{data-and-consistency-issues}
 
+\textbf{Stored data.} The only data that needs to be stored are the rooms, with the content described in
+\cref{modelling}. They are stored in the database, and not in the memory of the backend servers, for two
+reasons: they must survive a restart, and all backend servers must be able to read and change the same rooms.
+The catalogue and the audio files never change, so they are not in the database: every backend server has its
+own identical copy.
+
+\textbf{Type of storage.} Rooms are stored as documents: each room is one document, identified by its room
+code. A room is always read and saved as a whole, so a document fits it well. In a relational database, the
+same room would be divided among several tables (participants, queue and votes), which would have to be joined
+at every read. In addition, the replacement of a single document is atomic: a room is either saved completely
+or not at all.
+
+\textbf{Queries.} Only the backend servers access the database. They read a room by its code before every
+command, when a client opens the page again, and when a client opens a WebSocket connection. They save a room
+after every command that changes it, and when a room is created they check that the new code is not already in
+use. They also subscribe to the changes of all rooms.
+
+\textbf{Shared data.} The backend servers share the rooms, but they never exchange them directly: one writes a
+room to the database and the others read it from there. This is a form of indirect communication through shared
+data.
+
+\subsubsection*{Concurrent changes}
+
+Several backend servers can read the same room at the same time without problems. Writing is different. To
+change a room, a backend server reads it, modifies its own copy and saves it. If two backend servers do this at
+the same moment, both start from the same copy, and the one that saves last overwrites the change of the other.
+This problem is called \emph{lost update}. It was reproduced by adding 20 tracks to a room at the same moment
+through two backend servers: only between 11 and 19 of them were left in the queue. With one backend server, all
+20 were kept, because it handled the changes one at a time.
+
+The problem is solved with \emph{optimistic concurrency control}~\cite{kung1981optimistic}. Every room has a version number that
+increases at every save. A backend server saves a room only if the room in the database still has the version
+that was read; the database performs the check and the replacement as one atomic operation (compare-and-swap).
+If the version has changed, the save is rejected, and the backend server reads the room again and repeats the
+action on the new copy, up to five times. \Cref{fig:conflict} shows an example. After this change, all 20
+tracks were kept in five test runs out of five.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    actor/.style={draw, rounded corners, align=center, font=\small, minimum width=2.4cm, minimum height=0.8cm},
+    msg/.style={->, >=stealth},
+    reply/.style={->, >=stealth, dashed},
+    note/.style={font=\footnotesize, above, inner sep=2pt}
+  ]
+    \foreach \x/\n in {0/Backend 1, 5.6/Database, 11.2/Backend 2} {
+      \node[actor] at (\x, 0) {\n};
+      \draw[dotted] (\x, -0.4) -- (\x, -7.4);
+    }
+    \draw[reply] (5.6, -1.1)  -- node[note] {room, version 5}            (0, -1.1);
+    \draw[reply] (5.6, -1.1)  -- node[note] {room, version 5}            (11.2, -1.1);
+    \draw[msg]   (0, -2)      -- node[note] {add track A, save if version is 5} (5.6, -2);
+    \draw[reply] (5.6, -2.8)  -- node[note] {saved, now version 6}       (0, -2.8);
+    \draw[msg]   (11.2, -3.6) -- node[note] {add track B, save if version is 5} (5.6, -3.6);
+    \draw[reply] (5.6, -4.4)  -- node[note] {rejected}                   (11.2, -4.4);
+    \draw[reply] (5.6, -5.2)  -- node[note] {room, version 6, with track A} (11.2, -5.2);
+    \draw[msg]   (11.2, -6)   -- node[note] {add track B, save if version is 6} (5.6, -6);
+    \draw[reply] (5.6, -6.8)  -- node[note] {saved, now version 7}       (11.2, -6.8);
+  \end{tikzpicture}
+  \caption{Two backend servers change the same room at the same time. Dashed arrows are responses of the
+  database; the read requests are omitted. At the end, the queue contains both tracks.}
+  \label{fig:conflict}
+\end{figure}
+
+The alternative is \emph{locking}: a backend server locks the room before reading it, and the others wait until
+it has finished. Locking was not chosen because conflicts are rare, so most of the waiting would be unnecessary,
+and because a backend server that fails while holding a lock would block the room.
+
+\subsubsection*{Remaining limits}
+
 \begin{itemize}
-  \item Is there any data that needs to be stored?
-  %
-  \begin{itemize}
-    \item \emph{what} data? \emph{where}? \emph{why}?
-  \end{itemize}
-  
-  \item how should \emph{persistent data} be \textbf{stored}?
-  %
-  \begin{itemize}
-    \item e.g.~relations, documents, key-value, graph, etc.
-    \item why?
-  \end{itemize}
-  
-  \item Which components perform queries on the database?
-  %
-  \begin{itemize}
-    \item \emph{when}? \emph{which} queries? \emph{why}?
-    \item concurrent read? concurrent write? why?
-  \end{itemize}
-  
-  \item Is there any data that needs to be shared between components?
-  %
-  \begin{itemize}
-    \item \emph{why}? \emph{what} data?
-  \end{itemize}
+  \item The changes of a room are ordered by its version, but the clients see them with a short delay
+  (eventual consistency~\cite{vogels2009eventually}). If a slow response arrives after a more recent update, a client can show the older
+  state until the next update. The state in the database is not affected.
+  \item Skipping is not idempotent: if two participants skip at the same moment, two tracks are skipped. This
+  could be solved like the end of a track, by sending the track that the participant wants to skip.
 \end{itemize}
-
-Who notices the end? The browsers, because they're the ones playing. The \textless{}audio\textgreater{} element fires an ended event when the song finishes. The server never plays anything, so it has nothing to notice.
-
-The problem: with 3 tabs open, the song ends in all 3, so the server gets 3 reports. If each report meant "next track", you'd skip 2 songs.
-
-The solution: each report says which playback it saw: the track id and the updated at of that moment. 
-The server moves on only if that is still the current playback.
-
-Doing it once or three times gives the same result. That's idempotency.
-
-Why not just track id? Because duplicates are allowed in the queue. If track 1 is queued twice, 
-a late report would skip the second copy too. updated at is new every time a song starts, so it tells the 
-two copies apart.
-
-One more exam point: skip is not idempotent. If two people press skip at the same moment, two songs are skipped. Same problem, same possible fix, and a good thing to mention if you're asked about it.
-
-Mongo doesn't know about the backends, so how does it connect them?
-The difference is where the data lives:
-
-The dict lives inside one backend program's memory. Another program can't look inside it. Two uvicorns means two separate memories.
-Mongo is its own program, reachable over the network at mongo:27017. Any backend that knows the address (MONGO URL) can read and write the same rooms.
-That's right: Mongo stores nothing about the backends, and it doesn't need to. The backends never talk to each other directly. Each one only talks to Mongo:
-
-
-This is called indirect communication through shared data
-
-Every room gets a counter, version, that goes up with every save. Saving becomes: "replace the room only if it still has the version I read." If someone saved in between, the version has moved on, nothing matches, and the save is rejected. The backend then reads the fresh room and does the action again:
-
-
-Backend 2: reads (version 5)              Backend 3: reads (version 5)
-Backend 2: save if version is 5 → yes now version 6
-Backend 3: save if version is 5 → no (it's 6) → reads again: version 6, queue [1]
-           → adds song 2 → save if version is 6 → yes  Result: [1, 2]
-This is called optimistic concurrency control: assume nobody interferes, and check at the moment of saving. The alternative is locking: lock the room before reading, and everyone else waits. That's slower, and a backend that crashes while holding the lock blocks the room.
-You've already used this idea once. track\_ended checks updated\_at before moving on, which is the same trick.
-
-Lost update:
-It appears only with replication: with 2 backends, 11–19 of 20 songs survived, with 1 backend 20 of 20.
-It's fixed with optimistic concurrency (a version number, compare-and-swap, retry): 20 of 20, five runs in a row.
-The fix doesn't depend on the number of backends. It would also protect a single backend that used the async driver.
 
 \subsection{Fault-Tolerance}\label{fault-tolerance}
 
+\textbf{Replication.} The backend servers are replicated: since they are stateless, any of them can replace one
+that has failed. The data is not replicated: there is only one database server. Rooms are saved on disk, so they
+survive a restart of the database, but not the loss of the disk.
+
+\textbf{Timeouts, retries and heartbeats.} The system uses the following mechanisms:
+
 \begin{itemize}
-  \item Is there any form of data \textbf{replication} / federation / sharing?
-  %
-  \begin{itemize}
-    \item \emph{why}? \emph{how} does it work?
-  \end{itemize}
-  
-  \item Is there any \textbf{heart-beating}, \textbf{timeout}, \textbf{retry mechanism}?
-  %
-  \begin{itemize}
-    \item \emph{why}? \emph{among} which components? \emph{how} does it work?
-  \end{itemize}
-  
-  \item Is there any form of \textbf{error handling}?
-  %
-  \begin{itemize}
-    \item \emph{what} happens when a component fails? \emph{why}? \emph{how}?
-  \end{itemize}
+  \item \textbf{Client to backend server:} when a WebSocket connection is lost, the client tries to open a new
+  one every second, until it succeeds. The backend server also sends a heartbeat on every open connection every
+  20 seconds, and closes the connection if the client does not answer.
+  \item \textbf{Reverse proxy to backend server:} a backend server that does not accept a connection within one
+  second is considered unavailable, and the request is sent to another one. In addition, the list of the running
+  backend servers is refreshed every five seconds.
+  \item \textbf{Backend server to database:} if the database cannot be reached within five seconds, the request
+  fails with an error instead of waiting forever. A save that is rejected because of a concurrent change is
+  repeated up to five times (\cref{data-and-consistency-issues}).
 \end{itemize}
 
-TCP only guarantees delivery while the connection is open. If Elzem's Wi-Fi drops for 10 seconds:
+\textbf{Failure of a component.} The effects depend on which component fails:
 
-Her connection breaks.
-Messages the server sends during those 10 seconds never reach her.
-When she reconnects, her browser still shows the old queue.
-TCP can't fix this, because it's a new connection. Your application has to. This is easy with the design
- we chose, where the server always sends the whole room state, not just "song 3 was added":
+\begin{itemize}
+  \item \textbf{A backend server:} its clients reconnect to another one, which took between 1 and 1.3 seconds in
+  our tests. After reconnecting, they immediately receive the whole room, so the updates they missed do not have
+  to be sent again. A request that was being handled at the moment of the failure can be lost, and the
+  participant has to repeat the action. If all backend servers fail, the clients keep trying and recover without
+  a page refresh as soon as one is running again.
+  \item \textbf{The database:} no room can be read or changed, and every command fails with an error, but the
+  saved rooms are not lost. After an interruption of a few seconds, the system recovers by itself. After a longer
+  one (one minute in our test), commands work again, but the backend servers no longer receive notifications, so
+  live updates return only when the backend servers are restarted. The solution would be to subscribe to the
+  changes again after an error.
+  \item \textbf{The reverse proxy:} the system cannot be reached until the proxy is restarted. The clients then
+  reconnect by themselves.
+  \item \textbf{A client:} the other participants are not affected. If the client comes back, it receives the
+  current state of the room.
+\end{itemize}
 
-When a browser connects or reconnects, the server immediately sends it the current room. Anything it missed
- is fixed by that one message.
+The database and the reverse proxy are therefore single points of failure. They could be replicated too, but this
+was considered outside the scope of the project.
 
-This is a real fault-tolerance question, and exactly the kind of thing your course looks at.
-
-Fault tolerance:
-When a backend is stopped, its tabs reconnect to a running one in about 1.3 s (measured in the logs), and get the full room on connect, so nothing missed needs replaying.
-nginx re-checks Docker's DNS every 5 s, so a stopped backend costs at most one request with a 1 s delay (it was about 3 s per attempt before).
-A total outage recovers with no refresh.
+\textbf{Error handling.} Expected errors, such as a wrong room code or a username that is already taken, are
+refused with an error response, and the room is not changed.
 
 \subsection{Availability}\label{availability}
 
-\begin{itemize}
-  \item Is there any \textbf{caching} mechanism?
-  %
-  \begin{itemize}
-    \item \emph{where}? \emph{why}?
-  \end{itemize}
-  
-  \item Is there any form of \textbf{load balancing}?
-  %
-  \begin{itemize}
-    \item \emph{where}? \emph{why}?
-  \end{itemize}
+\textbf{Caching.} There is no cache between the backend servers and the database. Rooms change often, and a cache
+in each backend server could contain old data after a change made through another one. Reading a room is also
+fast, since it is a single small document. On the client side, the catalogue is requested only once, when the
+page is opened, and the browser can keep a copy of the audio files, as for any other web resource.
 
-  \item In case of \textbf{network partitioning}, how does the system behave?
-  %
-  \begin{itemize}
-    \item \emph{why}? \emph{how}?
-  \end{itemize}
+\textbf{Load balancing.} The reverse proxy distributes the requests among the backend servers in turns
+(round-robin): the first request goes to backend server 1, the second to backend server 2, the third to backend
+server 1 again, and so on. This simple strategy is sufficient, because all backend servers are identical and all
+requests are light. A WebSocket connection is assigned in the same way when it is opened, and then stays on the
+same backend server until it is closed. As a consequence, when a failed backend server returns, the existing
+connections are not moved back to it: it only receives new ones.
+
+\textbf{Network partitioning.} The behaviour depends on where the network is interrupted:
+
+\begin{itemize}
+  \item \textbf{Between a client and the server:} the client shows the last known state of the room and a grey
+  status dot, once it has detected that the connection is lost. The part of the track that has already been
+  downloaded can continue to play, but commands fail, and they are not saved to be sent later. When the network
+  returns, the client reconnects and receives the current state. The other participants are not affected.
+  \item \textbf{Between a backend server and the database:} that backend server cannot read or change any room, so
+  the commands it receives fail. It never accepts a change that it cannot save. The reverse proxy does not detect
+  this situation, because the backend server still accepts connections, so it continues to send requests to it.
 \end{itemize}
 
-When nginx starts, it asks Docker's built-in name lookup (DNS), "what is backend?". With -{}-scale backend=2, Docker answers with two addresses, one per container. When a name has several addresses, nginx takes turns between them: backend 1, then backend 2, then backend 1 again. This is called round-robin
+In terms of the CAP theorem~\cite{gilbert2002brewer}, the system prefers consistency to availability: during a partition it refuses a
+change rather than accepting different versions of the same room, which would have to be merged later.
 
 \subsection{Security}\label{security}
 
-\begin{itemize}
-  \item Is there any form of \textbf{authentication}?
-  %
-  \begin{itemize}
-    \item \emph{where}? \emph{why}?
-  \end{itemize}
+\textbf{Authentication.} There is no authentication. A user only chooses a username, which is a display name and
+does not prove who they are. This was a deliberate choice: the system stores no sensitive data, and joining a room
+should be as quick as possible.
 
-  \item Is there any form of \textbf{authorization}?
-  %
-  \begin{itemize}
-    \item which sort of \emph{access control}?
-    \item which sorts of users / \emph{roles}? which \emph{access rights}?
-  \end{itemize}
+\textbf{Authorization.} Access is controlled only by the room code, which works as a shared secret: anyone who
+knows the code can see and control the room. The code has six characters chosen among 36 letters and digits, which
+gives about 2.2 billion combinations, and it is generated with a cryptographically secure random generator, so it
+is hard to guess. There are two roles, host and participant, but they have the same access rights. The server does
+not verify who sends a command, so a user who knows the code could, for example, vote with the username of another
+participant.
 
-  \item Are \textbf{cryptographic schemas} being used?
-  %
-  \begin{itemize}
-    \item e.g.~token verification,
-    \item e.g.~data encryption, etc.
-  \end{itemize}
-\end{itemize}
+\textbf{Cryptography.} Data is not encrypted: the current deployment uses plain HTTP and WebSocket connections,
+because it is a demonstration that runs on one machine. The database has no password, and its port is open on that
+machine to make development easier.
+
+Before making the system public, at least three changes would be needed: encrypted connections (HTTPS and secure
+WebSockets) at the reverse proxy, a database that is protected by a password and reachable only from the backend
+servers, and a limit on the number of requests, to prevent attempts to guess room codes. If the identity of the
+users became important, the server could give each participant a secret token when they join, and check it at every
+command.
 
 \section{Implementation}\label{implementation}
 
-Please report here all the implementation (technology-dependent) choices you made while implementing your design.
-
-\begin{quote}
-  If you run out of time for this project, you may consider leaving some aspect unimplemented, 
-  and simply discuss how you would have implemented them.
-  %
-  In this case, better would be to discuss unimplemented features in \cref{future-works}.
-\end{quote}
+This section describes the technologies used to implement the design.
 
 \begin{itemize}
-  \item which \textbf{network protocols} to use?
-  %
-  \begin{itemize}
-    \item e.g.~UDP, TCP, HTTP, WebSockets, gRPC, XMPP, AMQP, MQTT, etc.
-  \end{itemize}
-  
-  \item how should \emph{in-transit data} be \textbf{represented}?
-  %
-  \begin{itemize}
-    \item e.g.~JSON, XML, YAML, Protocol Buffers, etc.
-  \end{itemize}
-  
-  \item how should \emph{databases} be \textbf{queried}?
-  %
-  \begin{itemize}
-    \item e.g.~SQL, NoSQL, etc.
-  \end{itemize}
-  
-  \item how should components be \emph{authenticated}?
-  %
-  \begin{itemize}
-    \item e.g.~OAuth, JWT, etc.
-  \end{itemize}
-
-  \item how should components be \emph{authorized}?
-  %
-  \begin{itemize}
-    \item e.g.~RBAC, ABAC, etc.
-  \end{itemize}
+  \item \textbf{Network protocols.} The browser uses HTTP for commands, queries and audio files, and WebSocket
+  for live updates. The backend servers communicate with the database through MongoDB's own protocol. All of
+  them run on top of TCP, which delivers the messages complete and in order as long as the connection is open.
+  \item \textbf{Data representation.} The data exchanged between the browser and the backend servers is
+  represented as JSON, both over HTTP and over WebSocket. JSON is easy to read and is supported directly by
+  JavaScript and Python. Between the backend servers and MongoDB, the driver uses BSON, a binary format similar
+  to JSON.
+  \item \textbf{Database queries.} MongoDB is a NoSQL document database, which is queried through the PyMongo
+  driver and not with SQL. Three operations are the most important: \texttt{find\_one} reads a room by its code,
+  \texttt{replace\_one} saves it only if its version has not changed, and \texttt{watch} opens a \emph{change
+  stream}~\cite{mongodbchangestreams}, through which MongoDB notifies the backend servers of every change.
+  \item \textbf{Authentication and authorization.} Neither is implemented, for the reasons explained in
+  \cref{security}. Access to a room depends only on knowing its code.
 \end{itemize}
-
-websocket automatically runs TCP.
 
 \subsection{Technological details}\label{technological-details}
 
 \begin{itemize}
-  \item any particular \emph{framework} / \emph{technology} being exploited goes here
-\end{itemize}
-
-accept and send json are async in FastAPI, which is why connect and broadcast are async too. disconnect 
-only changes a list and doesn't wait for anything, so it stays a normal def
-
-\begin{itemize}
-  \item Path parameter (\texttt{code} with \texttt{\{code\}} in the route): read from the URL path, e.g.\ \texttt{/rooms/ABC123/join}.
-  \item Plain parameter (\texttt{username: str}): read from the URL query, e.g.\ \texttt{/rooms/ABC123/join?username=marco}.
-  \item Request model (\texttt{body: UsernameRequest}): read from the JSON body, e.g.\ \texttt{\{"username": "marco"\}}.
-  \item REST convention: the URL says \emph{which} resource; the body carries the data being sent.
-  \item Request models give validation for free (an empty username is rejected with 422), documentation in \texttt{/docs}, and room to add fields later.
-  \item \texttt{UsernameRequest} is used when a request is about \emph{who} (create, join, vote); \texttt{TrackRequest} when it is about \emph{which song} (add to queue).
+  \item \textbf{Backend: Python and FastAPI.} FastAPI supports both REST and WebSocket. It also checks the data of
+  every request automatically: for example, an empty username is refused before the application code runs.
+  \item \textbf{Frontend: React, built with Vite.} React updates the page automatically whenever a new room state
+  arrives. The WebSocket connection and the audio player use the standard features of the browser, without
+  additional libraries.
+  \item \textbf{Database: MongoDB 8.} It runs as a replica set, because change streams require one. The replica set
+  has only one member, so it does not provide a second copy of the data.
+  \item \textbf{Reverse proxy and load balancer: nginx.} It also delivers the files of the React application. It
+  finds the backend servers through the DNS server of Docker.
+  \item \textbf{Containers: Docker and Docker Compose.} Every component runs in its own container, and the whole
+  system starts with one command.
 \end{itemize}
 
 \section{Validation}\label{validation}
 
 \subsection{Automatic Testing}\label{automatic-testing}
 
-\begin{itemize}
-  \item how were individual components \textbf{\emph{unit}-test}ed?
-  
-  \item how was communication, interaction, and/or integration among components tested?
-  
-  \item how to \textbf{\emph{end-to-end}-test} the system?
-  %
-  \begin{itemize}
-    \item e.g.~production vs.~test environment
-  \end{itemize}
+The project has 40 automatic tests, and all of them pass: 37 for the backend, written with pytest, and 3 for the
+frontend, written with Vitest. The numbers in brackets refer to the functional requirements (FR,
+\cref{functional-requirements}) and the non-functional requirements (NFR, \cref{non-functional-requirements}).
 
-  \item for each test specify:
-  %
-  \begin{itemize}
-    \item rationale of individual tests
-    \item how were the test automated
-    \item how to run them
-    \item which requirement they are testing, if any
-  \end{itemize}
+\begin{itemize}
+  \item \textbf{Unit tests of the business logic} (15 tests). They check the rules of a room without network and
+  database, by keeping the rooms in memory: creating and joining a room, adding tracks, play, pause and skip
+  (FR 1, 2, 5, 7, 8). They also cover special cases, such as playing with an empty queue, or several clients
+  reporting the end of the same track, which must move the room forward only once (FR 10).
+  \item \textbf{Unit tests of the frontend} (3 tests). They check the calculation of the current position of a
+  track, using a simulated clock (NFR 3).
+  \item \textbf{Tests of the API} (15 tests). They send HTTP requests to the application and check the responses,
+  including errors such as a wrong room code or a username that is already taken (FR 1--5, 7--9). One test opens
+  a WebSocket connection and checks that it receives an update when a track is added (NFR 2).
+  \item \textbf{Integration tests with the database} (7 tests). They use a real MongoDB server, with a separate
+  database, so that real rooms are never changed. They check that a second backend server sees the same rooms
+  (NFR 1, 6), that a change saved in the database is notified to the listener of a backend server (NFR 1, 2), and
+  that no track is lost when two backend servers change the same room (NFR 4). In the last test, the conflict is
+  forced: a second backend server always saves the room just before the first one, so the test does not depend on
+  luck.
 \end{itemize}
 
-\begin{quote}
-recall that \emph{deployment} \textbf{automation} is commonly used to \emph{test} the system in \emph{production-like} environment
-\end{quote}
+After installing the dependencies, the tests are run from the main folder of the project with the following
+commands. The first one starts the database; without it, the tests that need MongoDB are skipped.
 
-\begin{quote}
-recall to test corner cases (crashes, errors, etc.)
-\end{quote}
+\begin{verbatim}
+docker compose up -d mongo
+cd backend
+python -m pytest
+cd ../frontend
+npm test
+\end{verbatim}
 
 \subsection{Acceptance test}\label{acceptance-test}
 
+The complete system was tested manually, in the same environment as the final deployment: all components in Docker
+containers, with two backend servers. These tests were not automated because they involve real browsers, sound and
+the failure of containers, which would have required much more time to automate.
+
 \begin{itemize}
-  \item did you perform any \emph{manual} testing?
-  %
-  \begin{itemize}
-    \item what did you test?
-    \item why wasn't it automatic?
-  \end{itemize}
+  \item \textbf{Use of the application:} the functions of the room page were tried in several browser tabs,
+  including those without an automatic test: removing a track (FR 6) and refreshing the page (FR 11).
+  \item \textbf{Updates between backend servers:} two tabs were connected to different backend servers. The changes
+  made in one tab appeared in the other without refreshing the page (NFR 1, 2, 7).
+  \item \textbf{Concurrent changes:} a script added 20 tracks to the same room at the same moment, through two
+  backend servers. Before the version check was introduced, between 11 and 19 tracks were kept; afterwards, all 20
+  were kept in five runs out of five (NFR 4).
+  \item \textbf{Failure of a backend server:} the backend server to which a tab was connected was stopped. The tab
+  reconnected to the other one in about 1.3 seconds and continued to receive updates (NFR 5).
+  \item \textbf{Failure of the database:} the database was stopped for 5 and for 60 seconds. No room was lost
+  (NFR 6). After the longer interruption, however, live updates returned only when the backend servers were
+  restarted. This limit is discussed in \cref{fault-tolerance}.
 \end{itemize}
 
 \section{Deployment}\label{deployment}
 
-\begin{itemize}
-  \item should one install your software from scratch, how to do it?
-  %
-  \begin{itemize}
-    \item provide instructions
-    \item provide expected outcomes
-  \end{itemize}
+The only software required is Git and Docker with Docker Compose, which is included in Docker Desktop. The
+system was tested with Docker 28.5 and Docker Compose 2.40. Python, Node.js and MongoDB do not have to be
+installed, because they run inside the containers. An internet connection is needed the first time, to download
+the images.
 
-  \item what software should be installed on the machines to run your project? which versions?
-  
-  \item should one set environment variables or configuration files?
-  
-  \item if you're using containerization (e.g.~Docker), 
-  describe how you engineered your deployment scrips (e.g. \texttt{docker-compose.yml} files)
-\end{itemize}
+\begin{enumerate}
+  \item Download the project:
+\begin{verbatim}
+git clone https://github.com/elzemaltun/listen-together.git
+cd listen-together
+\end{verbatim}
+  \item Start Docker, and then start the system with two backend servers:
+\begin{verbatim}
+docker compose up --build --scale backend=2
+\end{verbatim}
+  \item Open \url{http://localhost:8080} in a browser. \emph{Expected outcome:} the start page of Listen
+  Together is shown.
+  \item To check the containers, run \texttt{docker compose ps} in a second terminal. \emph{Expected outcome:}
+  one \texttt{mongo}, one \texttt{frontend} and two \texttt{backend} containers are running.
+  \item To stop the system, run \texttt{docker compose down}. The rooms are kept; to delete them as well, run
+  \texttt{docker compose down -v}.
+\end{enumerate}
+
+To simulate a failure, one backend server can be stopped while the system is running, with
+\texttt{docker stop listen-together-backend-2}, and started again with
+\texttt{docker start listen-together-backend-2}.
+
+No configuration is needed.
+
 
 \section{User Guide}\label{user-guide}
 
-\begin{itemize}
-  \item how to use your software?
-  %
-  \begin{itemize}
-    \item provide instructions
-    \item provide expected outcomes
-    \item provide screenshots if possible
-  \end{itemize}
-\end{itemize}
+\begin{enumerate}
+  \item \textbf{Create a room.} Open the application, enter a name and create a room. The room page opens, with
+  the six-character room code at the top. Click the code to copy it, and send it to the other participants.
+  \item \textbf{Join a room.} Enter a name and the room code. The new participant appears at the top of the page
+  for everyone. If the code is wrong, or the name is already used in that room, an error message is shown.
+  \item \textbf{Add and remove tracks.} Click the add button next to a track in the \emph{Library}. The track
+  appears under \emph{Up next} for everyone, and can be removed from there.
+  \item \textbf{Play and pause.} Use the button in the bar at the bottom. The music starts or stops for everyone,
+  at the same position.
+  \item \textbf{Skip.} The skip button moves to the next track immediately. With \emph{Vote skip}, the track is
+  skipped when more than half of the participants have voted; the button shows the number of votes.
+\end{enumerate}
+
+The dot at the top of the page shows the state of the connection. If it becomes grey, the page is reconnecting by
+itself, and nothing has to be done. After a page refresh, the user is still in the same room. In some browsers,
+the sound can be blocked after a refresh until the user clicks on the page and the playback is paused and started
+again.
+
+To try the application alone, open it in two tabs of the same browser and join the same room with two different
+names.
 
 \section{Self-evaluation}\label{self-evaluation}
 
-\begin{itemize}
-  \item An individual section is required for each member of the group
-  \item Each member must self-evaluate their work, listing the strengths and weaknesses of the product
-  \item Each member must describe their role within the group as objectively as possible.
-\end{itemize}
+I worked on this project alone, so I was responsible for all of its parts: the requirements, the design, the
+implementation, the tests and this report. I used AI tools during the development, but as a support and not as a
+replacement for my own understanding: I know what each line of the code does, and I know the architecture and its
+components well. The exception is the visual design of the user interface, which is not my own work. The goal of the
+project was to build a distributed system, so I preferred to spend my limited time on that part.
 
-It should be noted that each student is only responsible for their own section.
+\textbf{Strengths.} In my opinion, the project is simple but effective. It has few components, and each one has a
+clear purpose, yet it deals with real problems of distributed systems: keeping a shared state consistent, sending
+updates to clients connected to different servers, handling concurrent changes and recovering from the failure of a
+server. These solutions were also tested, by causing the problems on purpose and observing the result.
+
+\textbf{Weaknesses.} The database and the reverse proxy are single points of failure, there is no authentication, and
+the complete system was tested only manually. The project could also be larger and have more features, but the time
+was limited, and I preferred a small system that I understand completely.
+
+\textbf{What I learned.} I now understand distributed systems much better, mainly because I had to solve problems that
+I had only known in theory. The best example is the lost update: with one backend server everything worked, and with
+two servers some tracks disappeared. Seeing the problem happen, and then solving it, taught me why replication makes
+consistency more difficult.
 
 \section{Future works}\label{future-works}
 
-Discuss possible future works, improvements, extensions, optimizations, etc.
+\textbf{Reliability.}
+\begin{itemize}
+  \item \textbf{Recovery of live updates:} after a long failure of the database, the backend servers should
+  subscribe to the changes again by themselves, instead of having to be restarted (\cref{fault-tolerance}).
+  \item \textbf{No single points of failure:} the database could run as a replica set with three members on
+  different machines, so that another member takes over when one fails. A second reverse proxy could be added in
+  the same way.
+\end{itemize}
 
-Also discuss here any unimplemented feature, and how you would have implemented it.
+\textbf{Consistency and synchronization.}
+\begin{itemize}
+  \item \textbf{Old responses:} the version of the room could be sent to the clients, so that they can ignore a
+  state that is older than the one they already have.
+  \item \textbf{Repeated commands:} two skips at the same moment skip two tracks, and a play command sent while
+  the track is already playing moves it back to the last saved position. Both commands should have no effect when
+  they are repeated.
+  \item \textbf{Clock differences:} the position of a track is calculated with the clock of each device. The
+  client could measure the difference from the clock of the server and correct it.
+\end{itemize}
+
+\textbf{Users and permissions.}
+\begin{itemize}
+  \item \textbf{User accounts:} with authentication, the server could verify who sends each command, and users
+  could return to their rooms from another device.
+  \item \textbf{Rights of the host:} once users are authenticated, some actions could be reserved for the host.
+  For example, only the host could skip a track directly, while the other participants would have to vote.
+  \item \textbf{Leaving a room:} at present, participants stay in the list after closing the page, so they still
+  count in the majority needed to skip, and their name cannot be used again. The server could remove a participant
+  whose connection has been closed for some time. The waiting time is important, because a closed connection can
+  also mean a short network problem.
+\end{itemize}
+
+\textbf{Smaller improvements.}
+\begin{itemize}
+  \item \textbf{Previous track:} a track leaves the queue when it starts playing, so it is not possible to go back.
+  The room could keep a list of the tracks already played.
+  \item \textbf{Duplicate tracks:} if a track is in the queue twice, removing it always removes the first copy. The
+  position in the queue should be used instead of the track.
+  \item \textbf{Blocked sound:} when the browser blocks the sound after a refresh, the page could show a button to
+  start listening.
+  \item \textbf{Database access:} the commands use a synchronous database driver, so a backend server waits during
+  each database operation. An asynchronous driver would allow it to handle other requests in the meantime.
+\end{itemize}
 
 \bibliographystyle{plain}
 \bibliography{references}
