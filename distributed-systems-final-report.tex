@@ -9,10 +9,9 @@
 \newcommand{\emailaddr}[1]{\href{mailto:#1}{\texttt{#1}}}
 
 \title{\LARGE
-    Final Report Template\\
-    (replace with your project name)
+    Listen Together: A Distributed Music Sharing Application
 }
-\subtitle{Final Report for the Distributed Systems Course [Your academic year here]}
+\subtitle{Final Report for the Distributed Systems Course [2026/2027]}
 
 % Consider watching:
 % https://www.youtube.com/watch?v=ihxSUsJB_14
@@ -34,90 +33,208 @@
 
 \section*{Disclaimer (if needed)}
 
-During the preparation of this work, the author(s) used [NAME TOOL / SERVICE] to [REASON].
+During the preparation of this work, the author used AI for UI design, the frontend tests and Docker setup.
+the nginx configuration (DNS re-resolve, connect timeout) were written by the author with guidance.
 
 After using this tool/service, 
-the author(s) reviewed and edited the content as needed 
-and take(s) full responsibility for the content of the final report/artifact.
+the author reviewed and edited the content as needed 
+and take full responsibility for the content of the final report/artifact.
 
-\section*{Quick \LaTeX{} suggestions}
 
-If you need to cite a reference, you can use the \texttt{cite} command, 
-like providing the BibTex key of some entry in the \texttt{references.bib} file, 
-e.g.: \cite{adams1995hitchhiker}.
+\section{MY OWN NOTES!!!!!}
+is playing is the state. play and pause are the actions that change it correctly. 
+It's like a light: the light being on is the state, and the switch is the action.
+They look unnecessary right now because yours only flip is playing. The real actions do more:
+pause must also calculate position = position + (time - updated at). Otherwise everyone would resume 
+from the wrong point.
+play must load the first song when nothing is loaded, and set updated at to now.
+There's also a distributed-systems reason. Why not let the frontend send 
+\{"is playing": false, "position": 83.2\} directly? Every browser has its own clock and 
+position, so five users would send five slightly different values. When the server works 
+out the state from its own clock, there is one source of truth, and that's the basis for syncing.
 
-You can find pre-coocked BibTex entries for most Computer Science papers on \href{https://dblp.uni-trier.de/}{DBLP}.
 
-If you need to include an image,
-let \LaTeX{} decide where to put it by using the \texttt{figure} environment,
-with a \texttt{includegraphics} command inside it.
-%
-If your need to reference a figure,
-use the \texttt{label} command to assign a label to the figure,
-and then use the \texttt{cref} command to reference it.
-%
-Put figures in the \texttt{figures} folder.
-%
-A complete example is shown in \cref{fig:universe}.
+Play pressed, nothing loaded	A user	play calls it
+Skip	A user, later after a vote	skip calls it
+The song ends on its own	Nobody presses anything	Not solved yet
+For the third one, I recommend that the browsers report it: when the audio ends, the browser sends "track 3 
+ended". With five people in a room, five browsers send that message, so the server has to accept the first 
+and ignore the other four. It can do that by checking whether "3" is still the current song, and doing nothing 
+if it isn't. Handling repeated messages safely like this is called idempotency, and it's a good topic for your 
+project.
 
-\begin{figure}
-    \centering
-    \includegraphics[width=0.5\textwidth]{figures/universe.jpg}
-    \caption{This is an example image}
-    \label{fig:universe}
-\end{figure}
+That needs a frontend, so build play, pause and skip now, and leave "song ended" for the WebSocket step.
 
-Do \textbf{not} put any placement constraint on figures,
-such as \texttt{[h]} or \texttt{[h!]}.
-%
-Same considerations apply for other floating elements 
-(e.g. tables, algorithms, listings, etc.).
 
-Do \textbf{not} use the \texttt{\textbackslash\textbackslash} or \texttt{\textbackslash newline} commands to break lines.
+With REST, only the client can start a conversation. The browser asks and the server answers, and the server 
+can never speak first.
 
-Just leave an empty line between two paragraphs to start a new one.
-%
-The new line will be automatically indented.
-%
-This is intended: it is the \LaTeX{} way to separate capoverses.
+The server knows the queue changed, but it has no way to tell Elzem. With only REST, her browser would 
+have to keep asking, "anything new? anything new?", once every second. That's called polling. It's wasteful, 
+and changes still arrive late.
+A WebSocket is a connection that stays open, so either side can send a message at any time
 
-\section{Concept}\label{concept}
+websocket automatically runs TCP.
+TCP only guarantees delivery while the connection is open. If Elzem's Wi-Fi drops for 10 seconds:
 
-Here you should explain:
+Her connection breaks.
+Messages the server sends during those 10 seconds never reach her.
+When she reconnects, her browser still shows the old queue.
+TCP can't fix this, because it's a new connection. Your application has to. This is easy with the design
+ we chose, where the server always sends the whole room state, not just "song 3 was added":
+
+When a browser connects or reconnects, the server immediately sends it the current room. Anything it missed
+ is fixed by that one message.
+
+This is a real fault-tolerance question, and exactly the kind of thing your course looks at.
+
+accept and send json are async in FastAPI, which is why connect and broadcast are async too. disconnect 
+only changes a list and doesn't wait for anything, so it stays a normal def
+
+There's one manager for the whole server, with one list per room inside it
+
+each tab is a client. In distributed-systems terms, the server is the node. Rooms aren't nodes; they're just entries in a dictionary.
+Application-level multicast: the group logic is in your code, not the network.
+Publish subscribe (pub/sub): tabs subscribe to a room by connecting to its WebSocket, and actions publish updates to that room. This is a standard distributed-systems pattern, and probably the best term for your report.
+So you could describe it as "room updates are published to all clients subscribed to that room, over their WebSocket connections."
+REST (fetch) is a letter: you ask, you get one answer, and it's done.
+A WebSocket is an open line: the server can talk whenever something changes.
+The idea first
+Who notices the end? The browsers, because they're the ones playing. The \textless{}audio\textgreater{} element fires an ended event when the song finishes. The server never plays anything, so it has nothing to notice.
+
+The problem: with 3 tabs open, the song ends in all 3, so the server gets 3 reports. If each report meant "next track", you'd skip 2 songs.
+
+The solution: each report says which playback it saw: the track id and the updated at of that moment. 
+The server moves on only if that is still the current playback.
+
+Doing it once or three times gives the same result. That's idempotency.
+
+Why not just track id? Because duplicates are allowed in the queue. If track 1 is queued twice, 
+a late report would skip the second copy too. updated at is new every time a song starts, so it tells the 
+two copies apart.
+
+One more exam point: skip is not idempotent. If two people press skip at the same moment, two songs are skipped. Same problem, same possible fix, and a good thing to mention if you're asked about it.
+
+Browser → localhost:8080
+  → Docker forwards port 8080 to the frontend container (port 80)        docker-compose.yml: "8080:80"
+  → nginx sees /rooms/... → forwards to http://backend:8000              nginx.conf: proxy pass
+  → FastAPI endpoint → service → MongoRoomStore                          your Python code
+  → PyMongo sends it to mongo:27017 → Mongo saves the document           MONGO URL in compose
+  → the answer goes back the same way
+
+Mongo doesn't know about the backends, so how does it connect them?
+The difference is where the data lives:
+
+The dict lives inside one backend program's memory. Another program can't look inside it. Two uvicorns means two separate memories.
+Mongo is its own program, reachable over the network at mongo:27017. Any backend that knows the address (MONGO URL) can read and write the same rooms.
+That's right: Mongo stores nothing about the backends, and it doesn't need to. The backends never talk to each other directly. Each one only talks to Mongo:
+
+
+This is called indirect communication through shared data
+
+
+Ours is a reverse proxy: it sits in front of the servers, and the browser thinks it's talking to one server. A load balancer is a reverse proxy that chooses between several servers each time. That's why the next step is a small change to nginx.conf: the same middleman, now with more than one backend to choose from.
+questions to answer:
+What's the difference between the dict in InMemoryRoomStore and MongoDB, and why does it matter with 2 backends?
+You click "add song" in Docker mode. Name every stop the request makes, from the browser to Mongo.
+Why did the rooms survive Ctrl+C and docker compose up? What would delete them?
+What does save in mongo.py do, and what does "upsert" mean?
+What is nginx doing in our project right now, and what does it become with -{}-scale backend=2?
+Why is Mongo a replica set with only one member, and what does that not give you?
+Why does the Dockerfile install requirements.txt when you already have a .venv?
+With 2 backends, why do some updates not reach the other tab?
+
+Each backend has three parts
+Part	Its job	Faces
+Endpoints (api/rooms.py)	receive clicks (play, skip...) and save the room to MongoDB	tabs → backend
+Listener (changes.py, new)	hears "a room changed!" from MongoDB	MongoDB → backend
+Manager (connections.py)	holds the open WebSockets and pushes the room to its own tabs	backend → tabs
+
+When nginx starts, it asks Docker's built-in name lookup (DNS), "what is backend?". With -{}-scale backend=2, Docker answers with two addresses, one per container. When a name has several addresses, nginx takes turns between them: backend 1, then backend 2, then backend 1 again. This is called round-robin
+a tab listens to one backend (its WebSocket), but talks to any backend (its clicks).
+
+Every room gets a counter, version, that goes up with every save. Saving becomes: "replace the room only if it still has the version I read." If someone saved in between, the version has moved on, nothing matches, and the save is rejected. The backend then reads the fresh room and does the action again:
+
+
+Backend 2: reads (version 5)              Backend 3: reads (version 5)
+Backend 2: save if version is 5 → yes now version 6
+Backend 3: save if version is 5 → no (it's 6) → reads again: version 6, queue [1]
+           → adds song 2 → save if version is 6 → yes  Result: [1, 2]
+This is called optimistic concurrency control: assume nobody interferes, and check at the moment of saving. The alternative is locking: lock the room before reading, and everyone else waits. That's slower, and a backend that crashes while holding the lock blocks the room.
+You've already used this idea once. track\_ended checks updated\_at before moving on, which is the same trick.
+
+ask 'what is the 'store' in mongo tests???
+
+
+Stateless replicas + MongoDB change streams as pub/sub: backends never talk to each other. One click shows up as change from MongoDB in both backends' logs.
+Fault tolerance:
+When a backend is stopped, its tabs reconnect to a running one in about 1.3 s (measured in the logs), and get the full room on connect, so nothing missed needs replaying.
+nginx re-checks Docker's DNS every 5 s, so a stopped backend costs at most one request with a 1 s delay (it was about 3 s per attempt before).
+A total outage recovers with no refresh.
+Lost update:
+It appears only with replication: with 2 backends, 11–19 of 20 songs survived, with 1 backend 20 of 20.
+It's fixed with optimistic concurrency (a version number, compare-and-swap, retry): 20 of 20, five runs in a row.
+The fix doesn't depend on the number of backends. It would also protect a single backend that used the async driver.
+Alternative considered: routing by room (partitioning) instead of replicas. Live updates would come for free, but failover is harder and load can be uneven.
+AI disclosure: besides the UI, the frontend tests and the Docker/Mongo setup, mention that the nginx configuration (DNS re-resolve, connect timeout) and the test scaffolding were AI-written. The DS logic (listener, reconnect, version check and retry) was written by you with guidance.
+\section{AI NOTES (written by Claude for my reference, remove before submitting)}
+
+\subsection*{Request models: where FastAPI reads request data}
 
 \begin{itemize}
-  \item The type of product developed with that project, for example (non-exhaustive):
-  %
-  \begin{itemize}
-    \item Application (with GUI, be it mobile, web, or desktop)
-    \item Command-line application (CLI could be used by humans or scripts)
-    \item Library
-    \item Web-service(s)
-  \end{itemize}
-
-  \item Use case description:
-  %
-  \begin{itemize}
-    \item \emph{what} is the software doing?
-    \item \emph{where} are the users?
-    \item \emph{when} and \emph{how frequently} do they interact with the system?
-    \item \emph{how} do they \emph{interact} with the system? which \emph{devices} are they using?
-    \item does the system need to \emph{store} user's \textbf{data}? \emph{which}? \emph{where}?
-    \item most likely, there will be \emph{multiple} \textbf{roles}
-  \end{itemize}
-
-  \item Why is distribution needed?
-  %
-  \begin{itemize}
-    \item geographically distributed environments?
-    \item computation speedup?
-    \item resource sharing?
-    \item fault tolerance?
-    \item other reasons?
-  \end{itemize}
-  %
-  In any case, please elaborate.
+  \item Path parameter (\texttt{code} with \texttt{\{code\}} in the route): read from the URL path, e.g.\ \texttt{/rooms/ABC123/join}.
+  \item Plain parameter (\texttt{username: str}): read from the URL query, e.g.\ \texttt{/rooms/ABC123/join?username=marco}.
+  \item Request model (\texttt{body: UsernameRequest}): read from the JSON body, e.g.\ \texttt{\{"username": "marco"\}}.
+  \item REST convention: the URL says \emph{which} resource; the body carries the data being sent.
+  \item Request models give validation for free (an empty username is rejected with 422), documentation in \texttt{/docs}, and room to add fields later.
+  \item \texttt{UsernameRequest} is used when a request is about \emph{who} (create, join, vote); \texttt{TrackRequest} when it is about \emph{which song} (add to queue).
 \end{itemize}
+
+\subsection*{422 errors}
+
+\begin{itemize}
+  \item 422 means the request data is missing or has the wrong shape. FastAPI rejects it before the endpoint code runs.
+  \item To debug: \texttt{print(response.json())} in the test and run \texttt{pytest -s}. The \texttt{loc} field shows where FastAPI looked, e.g.\ \texttt{['query', 'username']}.
+\end{itemize}
+
+\section{Concept}\label{concept}
+  The product is a web application called \emph{Listen Together}. It works as a 'digital jukebox'. It lets a group of
+people listen to the same music at the same time, even when they are in different
+places. A user creates a room and shares its six-character code; the others join
+the room with that code and a username. Inside a room everyone shares one queue:
+participants pick tracks from a small catalogue of public-domain recordings, add them
+to the queue or remove them, and control playback with play, pause and skip. A track
+can also be skipped by vote, when more than half of the participants agree. Playback
+is synchronized: every participant hears the same second of the same track, and a
+change made by one participant appears for all the others immediately, without
+refreshing the page.
+
+Users can be anywhere: in the same room at a party, or in different cities listening
+together. They only need a device with a web browser, such as a laptop or a phone;
+nothing has to be installed. A session lasts as long as people listen, from minutes
+to hours. Interaction comes in short bursts (joining, adding a song, voting to skip),
+followed by long periods of passive listening. There are two roles: the host, who
+created the room, and the participants who joined it. All of them have the same
+rights over the queue and the playback; the host is only recorded and shown as the
+room's creator. The system stores no personal data: there are no accounts or
+passwords, and a username is only a display name, unique within its room. What is
+stored is the state of each room (its code, host, participants, queue, playback
+position and skip votes), kept in a MongoDB database so that it survives server
+restarts. Each browser tab only remembers its own room code and username, so that a
+page refresh brings the user back to the same room. The music files are stored on
+the server and streamed to the browsers.
+
+Distribution is needed first of all because the users themselves are distributed:
+each participant uses their own device, possibly in a different place, and all of
+them must see the same room and hear the same music at the same time. The room and
+its queue are a shared resource that all participants read and change concurrently,
+so keeping this state consistent across many devices is the core problem of the
+project. The server side is also replicated for fault tolerance: several backend
+instances run at the same time behind a load balancer, so if one of them stops, its
+users are reconnected to another one, and no room is lost because rooms are stored
+in the database. The same design lets the system scale by starting more backend
+instances. Computation speedup, on the other hand, is not a goal: each request does
+very little work, and the challenge is coordination, not computation.
 
 \section{Requirements Elicitation and Analysis}\label{requirements}
 
@@ -237,13 +354,27 @@ in \cref{requirements} and \cref{ds-features}.
 
 \subsection{Architecture}\label{architecture}
 
-\begin{itemize}
-  \item Which architectural style?
-  %
-  \begin{itemize}
-    \item why?
-  \end{itemize}
-\end{itemize}
+As the architectural style, a monolith, layered architecture is preferred. It is simple and easy to 
+follow the code and understand it compared to the other architectural styles. It contains three layers: 
+Presentation layer which contains the REST api and websockets, domain layer which contains the business 
+logic and rules, and the persistence layer which contains the database/storage. Each layer only interacts 
+with the layers directly above and below it. Layered architecture is chosen because the database is small 
+so direct interaction between business and persistence layer is simple. Moreover, Business layer can be 
+isolated from the communication protocols. Clean and hexagonal architectures were also considered. 
+They protect the business logic further by making storage depend on an interface defined by the application, 
+but they require additional abstractions. Because the domain is small and the project is developed by one 
+person, this extra structure was not considered worthwhile.
+
+
+The system is designed as a web application, with a client-server architecture. The client is a web 
+application that runs in the user's browser, while the server is a backend application that handles 
+requests from the client and interacts with the database. The server is responsible for managing user 
+accounts, playlists, and songs, while the client provides a user interface for interacting with the system.
+
+
+Stateless replicas + MongoDB change streams as pub/sub: backends never talk to each other. One click shows up as change from MongoDB in both backends' logs.
+
+Alternative considered: routing by room (partitioning) instead of replicas. Live updates would come for free, but failover is harder and load can be uneven.
 
 \subsection{Infrastructure}\label{infrastructure}
 
@@ -277,6 +408,17 @@ in \cref{requirements} and \cref{ds-features}.
 \begin{quote}
 Component diagrams are welcome here
 \end{quote}
+
+each tab is a client. In distributed-systems terms, the server is the node. Rooms aren't nodes; they're just entries in a dictionary.
+
+Browser → localhost:8080
+  → Docker forwards port 8080 to the frontend container (port 80)        docker-compose.yml: "8080:80"
+  → nginx sees /rooms/... → forwards to http://backend:8000              nginx.conf: proxy pass
+  → FastAPI endpoint → service → MongoRoomStore                          your Python code
+  → PyMongo sends it to mongo:27017 → Mongo saves the document           MONGO URL in compose
+  → the answer goes back the same way
+
+Ours is a reverse proxy: it sits in front of the servers, and the browser thinks it's talking to one server. A load balancer is a reverse proxy that chooses between several servers each time. That's why the next step is a small change to nginx.conf: the same middleman, now with more than one backend to choose from.
 
 \subsection{Modelling}\label{modelling}
 
@@ -328,6 +470,22 @@ Class diagram are welcome here
 Sequence diagrams are welcome here
 \end{quote}
 
+With REST, only the client can start a conversation. The browser asks and the server answers, and the server 
+can never speak first.
+
+The server knows the queue changed, but it has no way to tell Elzem. With only REST, her browser would 
+have to keep asking, "anything new? anything new?", once every second. That's called polling. It's wasteful, 
+and changes still arrive late.
+A WebSocket is a connection that stays open, so either side can send a message at any time
+
+Application-level multicast: the group logic is in your code, not the network.
+Publish subscribe (pub/sub): tabs subscribe to a room by connecting to its WebSocket, and actions publish updates to that room. This is a standard distributed-systems pattern, and probably the best term for your report.
+So you could describe it as "room updates are published to all clients subscribed to that room, over their WebSocket connections."
+REST (fetch) is a letter: you ask, you get one answer, and it's done.
+A WebSocket is an open line: the server can talk whenever something changes.
+
+a tab listens to one backend (its WebSocket), but talks to any backend (its clicks).
+
 \subsection{Behaviour}\label{behaviour}
 
 \begin{itemize}
@@ -342,6 +500,29 @@ Sequence diagrams are welcome here
 \begin{quote}
 State diagrams are welcome here
 \end{quote}
+
+is playing is the state. play and pause are the actions that change it correctly. 
+It's like a light: the light being on is the state, and the switch is the action.
+They look unnecessary right now because yours only flip is playing. The real actions do more:
+pause must also calculate position = position + (time - updated at). Otherwise everyone would resume 
+from the wrong point.
+play must load the first song when nothing is loaded, and set updated at to now.
+There's also a distributed-systems reason. Why not let the frontend send 
+\{"is playing": false, "position": 83.2\} directly? Every browser has its own clock and 
+position, so five users would send five slightly different values. When the server works 
+out the state from its own clock, there is one source of truth, and that's the basis for syncing.
+
+Play pressed, nothing loaded	A user	play calls it
+Skip	A user, later after a vote	skip calls it
+The song ends on its own	Nobody presses anything	Not solved yet
+
+There's one manager for the whole server, with one list per room inside it
+
+Each backend has three parts
+Part	Its job	Faces
+Endpoints (api/rooms.py)	receive clicks (play, skip...) and save the room to MongoDB	tabs → backend
+Listener (changes.py, new)	hears "a room changed!" from MongoDB	MongoDB → backend
+Manager (connections.py)	holds the open WebSockets and pushes the room to its own tabs	backend → tabs
 
 \subsection{Data and Consistency Issues}\label{data-and-consistency-issues}
 
@@ -373,6 +554,46 @@ State diagrams are welcome here
   \end{itemize}
 \end{itemize}
 
+Who notices the end? The browsers, because they're the ones playing. The \textless{}audio\textgreater{} element fires an ended event when the song finishes. The server never plays anything, so it has nothing to notice.
+
+The problem: with 3 tabs open, the song ends in all 3, so the server gets 3 reports. If each report meant "next track", you'd skip 2 songs.
+
+The solution: each report says which playback it saw: the track id and the updated at of that moment. 
+The server moves on only if that is still the current playback.
+
+Doing it once or three times gives the same result. That's idempotency.
+
+Why not just track id? Because duplicates are allowed in the queue. If track 1 is queued twice, 
+a late report would skip the second copy too. updated at is new every time a song starts, so it tells the 
+two copies apart.
+
+One more exam point: skip is not idempotent. If two people press skip at the same moment, two songs are skipped. Same problem, same possible fix, and a good thing to mention if you're asked about it.
+
+Mongo doesn't know about the backends, so how does it connect them?
+The difference is where the data lives:
+
+The dict lives inside one backend program's memory. Another program can't look inside it. Two uvicorns means two separate memories.
+Mongo is its own program, reachable over the network at mongo:27017. Any backend that knows the address (MONGO URL) can read and write the same rooms.
+That's right: Mongo stores nothing about the backends, and it doesn't need to. The backends never talk to each other directly. Each one only talks to Mongo:
+
+
+This is called indirect communication through shared data
+
+Every room gets a counter, version, that goes up with every save. Saving becomes: "replace the room only if it still has the version I read." If someone saved in between, the version has moved on, nothing matches, and the save is rejected. The backend then reads the fresh room and does the action again:
+
+
+Backend 2: reads (version 5)              Backend 3: reads (version 5)
+Backend 2: save if version is 5 → yes now version 6
+Backend 3: save if version is 5 → no (it's 6) → reads again: version 6, queue [1]
+           → adds song 2 → save if version is 6 → yes  Result: [1, 2]
+This is called optimistic concurrency control: assume nobody interferes, and check at the moment of saving. The alternative is locking: lock the room before reading, and everyone else waits. That's slower, and a backend that crashes while holding the lock blocks the room.
+You've already used this idea once. track\_ended checks updated\_at before moving on, which is the same trick.
+
+Lost update:
+It appears only with replication: with 2 backends, 11–19 of 20 songs survived, with 1 backend 20 of 20.
+It's fixed with optimistic concurrency (a version number, compare-and-swap, retry): 20 of 20, five runs in a row.
+The fix doesn't depend on the number of backends. It would also protect a single backend that used the async driver.
+
 \subsection{Fault-Tolerance}\label{fault-tolerance}
 
 \begin{itemize}
@@ -395,6 +616,24 @@ State diagrams are welcome here
   \end{itemize}
 \end{itemize}
 
+TCP only guarantees delivery while the connection is open. If Elzem's Wi-Fi drops for 10 seconds:
+
+Her connection breaks.
+Messages the server sends during those 10 seconds never reach her.
+When she reconnects, her browser still shows the old queue.
+TCP can't fix this, because it's a new connection. Your application has to. This is easy with the design
+ we chose, where the server always sends the whole room state, not just "song 3 was added":
+
+When a browser connects or reconnects, the server immediately sends it the current room. Anything it missed
+ is fixed by that one message.
+
+This is a real fault-tolerance question, and exactly the kind of thing your course looks at.
+
+Fault tolerance:
+When a backend is stopped, its tabs reconnect to a running one in about 1.3 s (measured in the logs), and get the full room on connect, so nothing missed needs replaying.
+nginx re-checks Docker's DNS every 5 s, so a stopped backend costs at most one request with a 1 s delay (it was about 3 s per attempt before).
+A total outage recovers with no refresh.
+
 \subsection{Availability}\label{availability}
 
 \begin{itemize}
@@ -416,6 +655,8 @@ State diagrams are welcome here
     \item \emph{why}? \emph{how}?
   \end{itemize}
 \end{itemize}
+
+When nginx starts, it asks Docker's built-in name lookup (DNS), "what is backend?". With -{}-scale backend=2, Docker answers with two addresses, one per container. When a name has several addresses, nginx takes turns between them: backend 1, then backend 2, then backend 1 again. This is called round-robin
 
 \subsection{Security}\label{security}
 
@@ -484,10 +725,24 @@ Please report here all the implementation (technology-dependent) choices you mad
   \end{itemize}
 \end{itemize}
 
+websocket automatically runs TCP.
+
 \subsection{Technological details}\label{technological-details}
 
 \begin{itemize}
   \item any particular \emph{framework} / \emph{technology} being exploited goes here
+\end{itemize}
+
+accept and send json are async in FastAPI, which is why connect and broadcast are async too. disconnect 
+only changes a list and doesn't wait for anything, so it stays a normal def
+
+\begin{itemize}
+  \item Path parameter (\texttt{code} with \texttt{\{code\}} in the route): read from the URL path, e.g.\ \texttt{/rooms/ABC123/join}.
+  \item Plain parameter (\texttt{username: str}): read from the URL query, e.g.\ \texttt{/rooms/ABC123/join?username=marco}.
+  \item Request model (\texttt{body: UsernameRequest}): read from the JSON body, e.g.\ \texttt{\{"username": "marco"\}}.
+  \item REST convention: the URL says \emph{which} resource; the body carries the data being sent.
+  \item Request models give validation for free (an empty username is rejected with 422), documentation in \texttt{/docs}, and room to add fields later.
+  \item \texttt{UsernameRequest} is used when a request is about \emph{who} (create, join, vote); \texttt{TrackRequest} when it is about \emph{which song} (add to queue).
 \end{itemize}
 
 \section{Validation}\label{validation}
